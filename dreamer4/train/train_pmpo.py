@@ -576,6 +576,9 @@ def parse_args():
                     help="> 0: cap dream start frame index to [0, start_max_t] (avoids dead post-failure tails)")
     ap.add_argument("--start_fail_weight", type=float, default=1.0,
                     help="> 1: oversample failed episodes as dream starts")
+    ap.add_argument("--critic_warmup", type=int, default=0,
+                    help="> 0: train ONLY the value head for the first N updates before updating the policy "
+                         "(prevents noisy step-0 advantages from knocking a strong policy off precision grasps)")
     return ap.parse_args()
 
 
@@ -712,9 +715,11 @@ def main():
         t0 = time.time()
         for step in range(cfg.steps):
             do_log = (step % cfg.log_every == 0)
-            frac = step / max(1, cfg.steps - 1)
-            for group, lr0 in zip(opt.param_groups, base_lrs):
-                group["lr"] = lr0 * (1.0 - frac) + cfg.lr_final * frac
+            in_critic_warmup = (step < cfg.critic_warmup)
+            frac_v = step / max(1, cfg.steps - 1)
+            frac_p = max(0, step - cfg.critic_warmup) / max(1, cfg.steps - 1 - cfg.critic_warmup)
+            opt.param_groups[0]["lr"] = 0.0 if in_critic_warmup else (base_lrs[0] * (1.0 - frac_p) + cfg.lr_final * frac_p)
+            opt.param_groups[1]["lr"] = base_lrs[1] * (1.0 - frac_v) + cfg.lr_final * frac_v
 
             is_real = real_env is not None and step % (cfg.dream_per_real + 1) == 0
             with torch.autocast("cuda", torch.bfloat16, enabled=bool(cfg.amp)):
@@ -740,7 +745,8 @@ def main():
             keep = (alive[:, :Hr] > 0) & (roll["continues"][:, :Hr] > 0)
             drop = cfg.adv_drop_frac
             if cfg.adv_drop_final >= 0:
-                drop += (cfg.adv_drop_final - drop) * min(1.0, step / max(1, cfg.adv_drop_steps))
+                p_step = max(0, step - cfg.critic_warmup)
+                drop += (cfg.adv_drop_final - drop) * min(1.0, p_step / max(1, cfg.adv_drop_steps))
             pol = agent.heads.policy
             with torch.no_grad():
                 plg = agent.prior_logits(roll, Hr)
@@ -758,11 +764,14 @@ def main():
                 coeff, pinfo = pmpo_coeffs(adv[keep], alpha=cfg.alpha, drop_frac=drop)
                 lp = pol.log_prob(lg[:, :Hr], roll["actions"])[keep]
                 kl = pol.kl(lg[:, :Hr], plg)[keep]
-                loss = cfg.value_weight * value_loss + (coeff * lp).sum() + cfg.beta * kl.mean()
-                if old_lg is None:
-                    old_lg = lg[:, :Hr].detach()
+                if in_critic_warmup:
+                    loss = cfg.value_weight * value_loss
                 else:
-                    loss = loss + cfg.kl_old * pol.kl(old_lg, lg[:, :Hr])[keep].mean()
+                    loss = cfg.value_weight * value_loss + (coeff * lp).sum() + cfg.beta * kl.mean()
+                    if old_lg is None:
+                        old_lg = lg[:, :Hr].detach()
+                    else:
+                        loss = loss + cfg.kl_old * pol.kl(old_lg, lg[:, :Hr])[keep].mean()
 
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
