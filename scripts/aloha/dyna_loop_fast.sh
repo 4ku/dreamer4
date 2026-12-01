@@ -44,6 +44,9 @@ CRITIC_WARMUP=${CRITIC_WARMUP:-0}
 REAL_DATA_LAST=${REAL_DATA_LAST:-0}
 REAL_EVERY=${REAL_EVERY:-5}
 REAL_DATA_MODE=${REAL_DATA_MODE:-both}
+AUTO_BETA=${AUTO_BETA:-0}           # 1: SR-gated adaptive BETA (0.20 <70% -> 0.35 <82% -> 0.45 >=82%)
+AUTO_HORIZON=${AUTO_HORIZON:-0}     # 1: SR-gated horizon (64 <82% -> 96 >=82%)
+AUTO_ONLINE_FRAC=${AUTO_ONLINE_FRAC:-0} # 1: ramp ONLINE_FRAC 0.50 (<256 eps) -> 0.75 (<512) -> 0.90 (>=512)
 FP8_ROLLOUT=${FP8_ROLLOUT:-0}
 PMPO_ONLINE=${PMPO_ONLINE:-1}       # 1: dream starts only from online dirs once any exist
 
@@ -134,6 +137,19 @@ while :; do
 
   t_iter=$(date +%s)
   pmpo_s=0; eval_s=0; collect_s=0; refresh_s=0
+
+  # Optional SR-gated / episode-gated automatic schedules (100% general, real-robot valid)
+  LAST_SR=$(awk -F'\t' 'NR>1{s=$2} END{print (s=="" ? 0 : s)}' "$R/heldout.tsv")
+  ONLINE_EPS=$(awk -F'\t' 'NR>1{e=$2} END{print e+0}' "$R/progress.tsv")
+  if [ "$AUTO_BETA" -gt 0 ]; then
+    BETA=$(awk -v s="$LAST_SR" 'BEGIN{if (s >= 0.82) print "0.45"; else if (s >= 0.70) print "0.35"; else print "0.20"}')
+  fi
+  if [ "$AUTO_HORIZON" -gt 0 ]; then
+    HORIZON=$(awk -v s="$LAST_SR" 'BEGIN{if (s >= 0.82) print "96"; else print "64"}')
+  fi
+  if [ "$AUTO_ONLINE_FRAC" -gt 0 ]; then
+    ONLINE_FRAC=$(awk -v e="$ONLINE_EPS" 'BEGIN{if (e >= 512) print "0.90"; else if (e >= 256) print "0.75"; else print "0.50"}')
+  fi
 
   # ---- Stage 1: PMPO in imagination (2 GPUs) ----
   t0=$(date +%s)
