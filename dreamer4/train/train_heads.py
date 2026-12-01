@@ -390,6 +390,14 @@ def parse_args():
     ap.add_argument("--bc_anchor_online", type=int, default=0,
                     help="with --bc_anchor > 0: 1 = mix 50% base demos + 50% own online successful episodes "
                          "(self-imitation of working real rollouts alongside the expert grasp anchor)")
+    ap.add_argument("--bc_anchor_temp", type=float, default=0.0,
+                    help="with --bc_anchor_online 1: > 0 weights online successes by exp((return - max)/temp)")
+    ap.add_argument("--bc_anchor_online_frac", type=float, default=0.5,
+                    help="with --bc_anchor_online 1: share of anchor clips from online successes; < 0 = adaptive "
+                         "min(0.75, n_online / (n_online + 250))")
+    ap.add_argument("--dyn_motion_bias", type=float, default=0.0,
+                    help="> 0 (e.g. 0.8 or 1.0): probability of sampling video-prediction windows proportional "
+                         "to proprio velocity + |reward| instead of uniformly (focuses WM on active contacts)")
     ap.add_argument("--bc_frac", type=float, default=1.0,
                     help="fraction of the dataset's demonstrations to clone")
     ap.add_argument("--bc_seed", type=int, default=0)
@@ -709,11 +717,24 @@ def train(cfg, world, out, writer, episodes, demos, n_train, dev, rng, init=None
             if not anchor_ids:
                 raise ValueError("--bc_anchor_online: no base demos or online successes found")
             if base_demos and online_succ:
-                anchor_p = np.array([0.5 / len(base_demos)] * len(base_demos)
-                                    + [0.5 / len(online_succ)] * len(online_succ), dtype=np.float64)
+                o_frac = (min(0.75, len(online_succ) / (len(online_succ) + 250.0))
+                          if cfg.bc_anchor_online_frac < 0 else float(cfg.bc_anchor_online_frac))
+                if cfg.bc_anchor_temp > 0:
+                    o_ret = np.array([episodes[i].get("meta", {}).get("return", 0.0) for i in online_succ], np.float64)
+                    ow = np.exp((o_ret - o_ret.max()) / cfg.bc_anchor_temp)
+                    ow /= ow.sum()
+                else:
+                    ow = np.full(len(online_succ), 1.0 / len(online_succ), np.float64)
+                bw = np.full(len(base_demos), (1.0 - o_frac) / len(base_demos), np.float64)
+                anchor_p = np.concatenate([bw, o_frac * ow])
                 anchor_p /= anchor_p.sum()
-            log(f"cloning anchor (50/50 online+base): {len(base_demos)} base demos + {len(online_succ)} online successes, "
-                f"{anchor_b} clips per step, weight {cfg.bc_anchor:g}", flush=True)
+                eff_o = int(round(1.0 / (ow ** 2).sum()))
+                log(f"cloning anchor ({o_frac:.0%} online / {1-o_frac:.0%} base): {len(base_demos)} base demos + "
+                    f"{len(online_succ)} online successes (eff {eff_o}, temp {cfg.bc_anchor_temp:g}), "
+                    f"{anchor_b} clips/step, weight {cfg.bc_anchor:g}", flush=True)
+            else:
+                log(f"cloning anchor (online+base): {len(base_demos)} base demos + {len(online_succ)} online successes, "
+                    f"{anchor_b} clips/step, weight {cfg.bc_anchor:g}", flush=True)
         else:
             anchor_ids = base_demos
             if not anchor_ids:
@@ -794,7 +815,7 @@ def train(cfg, world, out, writer, episodes, demos, n_train, dev, rng, init=None
                 image_batch = sync_rng.random() < cfg.image_batch_prob
                 T_dyn = 1 if image_batch else world.window
                 if store is not None:
-                    batch = store.sample_windows(dyn_B_rank, T_dyn, skip_terminal=image_batch, weights=dyn_w)
+                    batch = store.sample_windows(dyn_B_rank, T_dyn, skip_terminal=image_batch, weights=dyn_w, motion_bias=cfg.dyn_motion_bias)
                 else:
                     batch = sample_windows(episodes[:n_train], dyn_B_rank, T_dyn, rng, dev,
                                            skip_terminal=image_batch, weights=dyn_w)

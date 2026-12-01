@@ -40,6 +40,7 @@ START_RECENT_FRAC=${START_RECENT_FRAC:-0.7}
 START_MAX_T=${START_MAX_T:-0}       # >0 caps dream start frame index to [0, START_MAX_T]
 START_FAIL_W=${START_FAIL_W:-1.0}   # >1 oversamples failed episodes as dream starts
 DREAM_EPOCHS=${DREAM_EPOCHS:-1}
+CRITIC_WARMUP=${CRITIC_WARMUP:-0}
 FP8_ROLLOUT=${FP8_ROLLOUT:-0}
 PMPO_ONLINE=${PMPO_ONLINE:-1}       # 1: dream starts only from online dirs once any exist
 
@@ -64,7 +65,10 @@ DYN_W=${DYN_W:-10}                  # video-prediction loss weight
 FWD_W=${FWD_W:-0}                   # auxiliary forward-model loss weight
 DISTILL=${DISTILL:-1}               # 1: distill pre-refresh policy distribution
 BC_ANCHOR=${BC_ANCHOR:-0.5}         # >0: expert anchor cloning weight on base demos
-BC_ANCHOR_ONLINE=${BC_ANCHOR_ONLINE:-0} # 1: mix 50% base demos + 50% own online successes
+BC_ANCHOR_ONLINE=${BC_ANCHOR_ONLINE:-0} # 1: mix base demos + own online successes
+BC_ANCHOR_TEMP=${BC_ANCHOR_TEMP:-0.0}   # >0: exp(ret/T) weighting on online successes
+BC_ANCHOR_ONLINE_FRAC=${BC_ANCHOR_ONLINE_FRAC:-0.5} # <0 = adaptive up to 0.75
+DYN_MOTION_BIAS=${DYN_MOTION_BIAS:-0.0} # >0: active-motion window sampling in FastEpisodeStore
 BC_LOSS_W=${BC_LOSS_W:-1.0}
 ONLINE_FRAC=${ONLINE_FRAC:-1.0}     # video windows from online dirs
 DYN_RECENT_PARTS=${DYN_RECENT_PARTS:-2}
@@ -147,7 +151,7 @@ while :; do
         --start_online_frac "$START_FRAC" --base_parts "$PBASE" \
         --start_recent_parts "$START_RECENT_PARTS" --start_recent_frac "$START_RECENT_FRAC" \
         --start_max_t "$START_MAX_T" --start_fail_weight "$START_FAIL_W" \
-        --dream_epochs "$DREAM_EPOCHS" --fp8_rollout "$FP8_ROLLOUT" \
+        --dream_epochs "$DREAM_EPOCHS" --fp8_rollout "$FP8_ROLLOUT" --critic_warmup "$CRITIC_WARMUP" \
         ${PRIOR:+--prior_from "$PRIOR"} \
         > "$R/rl_$i.log" 2>&1 || fail "PMPO $i (see $R/rl_$i.log)"
     else
@@ -160,7 +164,7 @@ while :; do
         --start_online_frac "$START_FRAC" --base_parts "$PBASE" \
         --start_recent_parts "$START_RECENT_PARTS" --start_recent_frac "$START_RECENT_FRAC" \
         --start_max_t "$START_MAX_T" --start_fail_weight "$START_FAIL_W" \
-        --dream_epochs "$DREAM_EPOCHS" --fp8_rollout "$FP8_ROLLOUT" \
+        --dream_epochs "$DREAM_EPOCHS" --fp8_rollout "$FP8_ROLLOUT" --critic_warmup "$CRITIC_WARMUP" \
         ${PRIOR:+--prior_from "$PRIOR"} \
         > "$R/rl_$i.log" 2>&1 || fail "PMPO $i (see $R/rl_$i.log)"
     fi
@@ -246,6 +250,8 @@ print('%d\t%d\t%.4f\t%.3f' % (i, prev + len(e), sum(x['success'] for x in e)/len
         --lr "$RLR" --dyn_lr "$RDLR" --dyn_warmup "$WARM" --dyn_weight "$DYN_W" \
         --fwd_weight "$FWD_W" --bc_loss_weight "$BC_LOSS_W" \
         --distill "$DISTILL" --bc_last_part 1 --bc_anchor "$BC_ANCHOR" --bc_anchor_online "$BC_ANCHOR_ONLINE" \
+        --bc_anchor_temp "$BC_ANCHOR_TEMP" --bc_anchor_online_frac "$BC_ANCHOR_ONLINE_FRAC" \
+        --dyn_motion_bias "$DYN_MOTION_BIAS" \
         --dyn_online_frac "$ONLINE_FRAC" --dyn_recent_parts "$DYN_RECENT_PARTS" \
         --dyn_recent_frac "$DYN_RECENT_FRAC" --dyn_fail_weight "$FAIL_W" \
         --sched_K "$SCHED_K" --reward_offset "$REWARD_OFFSET" \
@@ -258,6 +264,8 @@ print('%d\t%d\t%.4f\t%.3f' % (i, prev + len(e), sum(x['success'] for x in e)/len
         --lr "$RLR" --dyn_lr "$RDLR" --dyn_warmup "$WARM" --dyn_weight "$DYN_W" \
         --fwd_weight "$FWD_W" --bc_loss_weight "$BC_LOSS_W" \
         --distill "$DISTILL" --bc_last_part 1 --bc_anchor "$BC_ANCHOR" --bc_anchor_online "$BC_ANCHOR_ONLINE" \
+        --bc_anchor_temp "$BC_ANCHOR_TEMP" --bc_anchor_online_frac "$BC_ANCHOR_ONLINE_FRAC" \
+        --dyn_motion_bias "$DYN_MOTION_BIAS" \
         --dyn_online_frac "$ONLINE_FRAC" --dyn_recent_parts "$DYN_RECENT_PARTS" \
         --dyn_recent_frac "$DYN_RECENT_FRAC" --dyn_fail_weight "$FAIL_W" \
         --sched_K "$SCHED_K" --reward_offset "$REWARD_OFFSET" \
