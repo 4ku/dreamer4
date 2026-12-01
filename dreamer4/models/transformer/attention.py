@@ -133,46 +133,47 @@ class MultiheadAttention(nn.Module):
             q = apply_rope(q, rope_cos, rope_sin)
             k = apply_rope(k, rope_cos, rope_sin)
 
-        # GQA: repeat K, V to match the number of query heads
-        # If n_kv_heads == n_heads, this is a no-op
-        if self.n_rep > 1:
-            k = k.repeat_interleave(self.n_rep, dim=1)  # (N, n_heads, L, head_dim)
-            v = v.repeat_interleave(self.n_rep, dim=1)
-
-        # Compute attention
+        drop = self.dropout_p if self.training else 0.0
         if self.logit_cap is not None:
-            # Fused SDPA cannot cap logits, so the capped path attends by hand and
-            # materializes the full (N, n_heads, L, L) logit matrix:
-            #   logits = (Q @ K^T) / sqrt(head_dim) -> cap -> mask -> softmax -> @ V
             scale = self.head_dim ** -0.5
-            logits = torch.matmul(q, k.transpose(-2, -1)) * scale  # (N, H, L, L)
-
-            # Soft capping: squashes logits to [-cap, +cap]
-            logits = self.logit_cap * torch.tanh(logits / self.logit_cap)
-
-            # Apply mask
-            if is_causal:
-                causal = torch.tril(
-                    torch.ones(L, L, device=x.device, dtype=torch.bool)
-                )
-                logits = logits.masked_fill(~causal, float("-inf"))
-            elif attn_mask is not None:
-                logits = logits.masked_fill(~attn_mask, float("-inf"))
-
-            weights = F.softmax(logits, dim=-1) # (N, n_heads, L, L)
-            drop = self.dropout_p if self.training else 0.0
-            if drop > 0:
-                weights = F.dropout(weights, p=drop)
-            y = torch.matmul(weights, v) # (N, n_heads, L, head_dim)
+            if self.n_rep > 1:
+                qg = q.view(N, self.n_kv_heads, self.n_rep, L, self.head_dim)
+                logits = torch.matmul(qg, k.unsqueeze(2).transpose(-2, -1)) * scale
+                logits = self.logit_cap * torch.tanh(logits / self.logit_cap)
+                if is_causal:
+                    causal = torch.tril(torch.ones(L, L, device=x.device, dtype=torch.bool))
+                    logits = logits.masked_fill(~causal, float("-inf"))
+                elif attn_mask is not None:
+                    logits = logits.masked_fill(~attn_mask.unsqueeze(2), float("-inf"))
+                weights = F.softmax(logits, dim=-1)
+                if drop > 0:
+                    weights = F.dropout(weights, p=drop)
+                y = torch.matmul(weights, v.unsqueeze(2)).view(N, self.n_heads, L, self.head_dim)
+            else:
+                logits = torch.matmul(q, k.transpose(-2, -1)) * scale
+                logits = self.logit_cap * torch.tanh(logits / self.logit_cap)
+                if is_causal:
+                    causal = torch.tril(torch.ones(L, L, device=x.device, dtype=torch.bool))
+                    logits = logits.masked_fill(~causal, float("-inf"))
+                elif attn_mask is not None:
+                    logits = logits.masked_fill(~attn_mask, float("-inf"))
+                weights = F.softmax(logits, dim=-1)
+                if drop > 0:
+                    weights = F.dropout(weights, p=drop)
+                y = torch.matmul(weights, v)
         else:
-            # Use PyTorch's fused SDPA (faster, no logit capping)
-            drop = self.dropout_p if self.training else 0.0
-            y = F.scaled_dot_product_attention(
-                q, k, v,
-                attn_mask=attn_mask,
-                dropout_p=drop,
-                is_causal=is_causal,
-            ) # (N, n_heads, L, head_dim)
+            if self.n_rep > 1 and attn_mask is not None:
+                # PyTorch's mem_efficient/flash SDPA disables fused kernels when enable_gqa=True + attn_mask
+                k_sdpa = k.repeat_interleave(self.n_rep, dim=1)
+                v_sdpa = v.repeat_interleave(self.n_rep, dim=1)
+                y = F.scaled_dot_product_attention(
+                    q, k_sdpa, v_sdpa, attn_mask=attn_mask, dropout_p=drop, is_causal=is_causal,
+                )
+            else:
+                y = F.scaled_dot_product_attention(
+                    q, k, v, attn_mask=attn_mask, dropout_p=drop, is_causal=is_causal,
+                    enable_gqa=(self.n_rep > 1),
+                )
 
         # Concat heads and project out: (N, n_heads, L, head_dim) -> (N, L, D)
         y = y.transpose(1, 2).contiguous().view(N, L, D)

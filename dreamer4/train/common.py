@@ -144,7 +144,7 @@ class LossCombiner:
             if device is not None:
                 self.normalizer = self.normalizer.to(device)
 
-    def __call__(self, terms: Dict[str, Optional[torch.Tensor]]
+    def __call__(self, terms: Dict[str, Optional[torch.Tensor]], *, sync_raw: bool = True
                  ) -> Tuple[torch.Tensor, Dict[str, float]]:
         """
         Combine raw loss tensors into the total training loss.
@@ -164,7 +164,8 @@ class LossCombiner:
         for name, value in terms.items():
             if value is None:
                 continue
-            raw[name] = float(value.detach())
+            if sync_raw:
+                raw[name] = float(value.detach())
             weight = self.weights[name]
             if weight == 0.0:
                 continue

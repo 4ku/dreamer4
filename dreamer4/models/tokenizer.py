@@ -43,6 +43,7 @@ Paper reference: section 3.1, figure 2(a), eq. 5.
 """
 
 from __future__ import annotations
+import os
 
 from typing import Tuple
 
@@ -503,6 +504,13 @@ class FrozenTokenizer(nn.Module):
             p.requires_grad_(False)
         self.tok = tok.eval()
         self.device = torch.device(device)
+        # Fast inference codec on CUDA: bf16 + fused SDPA on the encoder (L=816 -> 2.76x faster, mean|dz| ~1.9e-3).
+        # Set D4_FAST_TOK=0 to recover fp32 eager cap=50 encoding.
+        self.fast_amp = (self.device.type == "cuda" and os.environ.get("D4_FAST_TOK", "1") != "0")
+        if self.fast_amp:
+            for m in self.tok.encoder.modules():
+                if hasattr(m, "logit_cap"):
+                    m.logit_cap = None
 
     #: Windows per encoder / decoder call. The soft-capped attention materialises its logits, so one
     #: call over every window of a large batch runs out of memory -- decoding a 64-episode, 39-step
@@ -538,8 +546,9 @@ class FrozenTokenizer(nn.Module):
         v = v.permute(0, 1, 4, 2, 3).contiguous()              # (B,T,C,H,W)
         B, T = v.shape[:2]
         windows = self._slide(v)                               # (B*T,w,C,H,W)
-        z = torch.cat([self.tok.encode(patchify(w, self.patch_size))[:, -1]   # last frame per window
-                       for w in windows.split(self.max_windows)])
+        with torch.autocast(self.device.type, torch.bfloat16, enabled=self.fast_amp):
+            z = torch.cat([self.tok.encode(patchify(w, self.patch_size))[:, -1]   # last frame per window
+                           for w in windows.split(self.max_windows)]).float()
         z = z.reshape(B, T, self.n_latents, self.d_bottleneck)
         return pack_bottleneck_to_spatial(z, n_spatial=self.n_spatial, k=self.pack_k)
 
@@ -559,8 +568,9 @@ class FrozenTokenizer(nn.Module):
         assert video.shape[1] == self.history, "encode_last takes exactly one history window"
         v = video.to(self.device).float() / 255.0
         v = v.permute(0, 1, 4, 2, 3).contiguous()              # (B,w,C,H,W)
-        z = torch.cat([self.tok.encode(patchify(w, self.patch_size))[:, -1]
-                       for w in v.split(self.max_windows)])
+        with torch.autocast(self.device.type, torch.bfloat16, enabled=self.fast_amp):
+            z = torch.cat([self.tok.encode(patchify(w, self.patch_size))[:, -1]
+                           for w in v.split(self.max_windows)]).float()
         z = z.reshape(v.shape[0], 1, self.n_latents, self.d_bottleneck)
         return pack_bottleneck_to_spatial(z, n_spatial=self.n_spatial, k=self.pack_k)[:, 0]
 

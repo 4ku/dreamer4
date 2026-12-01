@@ -265,6 +265,7 @@ def clean_context_loss(
     proprio: Optional[torch.Tensor] = None,
     bootstrap_frac: float = 0.0,
     teacher: Optional[DynamicsModel] = None,
+    sync_aux: bool = True,
 ) -> Tuple[Dict[str, Optional[torch.Tensor]], Dict[str, float]]:
     """
     Predict frame ``p`` of ``z1`` from its (nearly) clean context.
@@ -383,7 +384,7 @@ def clean_context_loss(
     terms: Dict[str, Optional[torch.Tensor]] = {
         "flow": (_expand(ramp_weight(tau_f), flow_per) * flow_per).mean(),
         "proprio": None, "bootstrap": None}
-    aux = {"flow_mse": float(flow_per.mean().detach()), "boot_mse": 0.0}
+    aux = {"flow_mse": float(flow_per.mean().detach()), "boot_mse": 0.0} if sync_aux else {}
 
     # ---- bootstrap term on the target slot (teacher = two half-steps) -----
     if B_boot > 0:
@@ -417,7 +418,8 @@ def clean_context_loss(
         v_hat = velocity(z1_hat[B_flow:, p].float(), zt_b.float(), tau_b)
         boot_per = _expand((1.0 - tau_b).pow(2), v_hat) * (v_hat - v_target) ** 2
         terms["bootstrap"] = (_expand(ramp_weight(tau_b), boot_per) * boot_per).mean()
-        aux["boot_mse"] = float(boot_per.mean().detach())
+        if sync_aux:
+            aux["boot_mse"] = float(boot_per.mean().detach())
 
     # ---- proprio loss (x-prediction, all rows) ----------------------------
     if has_prop:

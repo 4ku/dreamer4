@@ -39,9 +39,14 @@ from types import SimpleNamespace
 
 import numpy as np
 import torch
+import torch.distributed as dist
 from torch.utils.tensorboard import SummaryWriter
 
 from dreamer4.agent_eval import evaluate, make_eval_envs
+from dreamer4.train.fast_utils import (
+    FastEpisodeStore, allreduce_grads, broadcast_modules, cleanup_dist,
+    init_dist, sync_combiner, unwrap_model,
+)
 from dreamer4.models.agent_heads import (agent_tokens_are_write_only, build_agent_heads,
                                          flatten_agent_out, mtp_targets, pretty_agent_summary,
                                          terminal_bins)
@@ -290,22 +295,27 @@ def agent_losses(heads, h, clip, *, mtp, demo_mask, teacher_logits=None):
 @torch.no_grad()
 def paper_metrics(world, heads, episodes, ids, *, T, batch, n_batches, rng, device,
                   term_bin, term_prob, tau_ctx, ctx_signal, emax,
-                  continues_from_reward):
+                  continues_from_reward, store=None, ids_t=None):
     """Held-out clone accuracy, reward MAE and the terminal precision / recall / F1.
 
     The F1 is the gate on phase 3: a dream ends when the reward head's own distribution says the
     episode ended, so a rule that misses terminal states -- or invents them -- is phase 3
     optimising the wrong task.
     """
-    was_heads, was_dyn = heads.training, world.dyn.training
+    dyn_eval = unwrap_model(world.dyn)
+    eval_world = SimpleNamespace(dyn=dyn_eval)
+    was_heads, was_dyn = heads.training, dyn_eval.training
     heads.eval()
-    world.dyn.eval()
+    dyn_eval.eval()
     hits = seen = 0
     mae, wr, tp, fp, fn = 0.0, 0, 0, 0, 0
     bins = heads.reward.twohot.bin_values
     for _ in range(n_batches):
-        clip = sample_clips(episodes, ids, batch, T, rng, device)
-        h = agent_forward(world, heads, clip, tau_ctx=tau_ctx,
+        if store is not None and ids_t is not None:
+            clip = store.sample_clips(ids_t, batch, T)
+        else:
+            clip = sample_clips(episodes, ids, batch, T, rng, device)
+        h = agent_forward(eval_world, heads, clip, tau_ctx=tau_ctx,
                           ctx_signal=ctx_signal, emax=emax)
         va = clip["valid_a"] > 0
         pred = heads.policy.sample(heads.policy.at(h, 0), greedy=True)
@@ -325,7 +335,7 @@ def paper_metrics(world, heads, episodes, ids, *, T, batch, n_batches, rng, devi
         fp += int((is_term & ~true & vr).sum())
         fn += int((~is_term & true & vr).sum())
     heads.train(was_heads)
-    world.dyn.train(was_dyn)
+    dyn_eval.train(was_dyn)
     prec = tp / max(1, tp + fp)
     rec = tp / max(1, tp + fn)
     return {"acc": hits / max(1, seen), "mae": mae / max(1, wr), "term_precision": prec,
@@ -490,6 +500,10 @@ def parse_args():
     ap.add_argument("--eval_envs", type=int, default=64, help="envs played in parallel")
     ap.add_argument("--log_every", type=int, default=50)
     ap.add_argument("--amp", type=int, default=1, help="bf16 autocast (no grad scaler needed)")
+    ap.add_argument("--compile", type=int, default=1, help="1 = torch.compile the dynamics transformer")
+    ap.add_argument("--gpu_sampler", type=int, default=1, help="1 = GPU-resident vectorized clip/window sampler")
+    ap.add_argument("--sched_K", type=int, default=0,
+                    help="denoising steps for scheduled sampling in clean_context_loss (0 = model K)")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--device", default="cuda")
     return ap.parse_args()
@@ -546,9 +560,12 @@ class Run:
               f"{wall / 60:.1f} min", flush=True)
 
 
-def train(cfg, world, out, writer, episodes, demos, n_train, dev, rng, init=None):
+def train(cfg, world, out, writer, episodes, demos, n_train, dev, rng, init=None,
+          *, rank=0, world_size=1):
     """Phase 2 as the paper writes it: agent tokens, MTP heads, the transformer finetuned.
     ``init`` (a phase-2/3 checkpoint) supplies the heads instead of fresh ones."""
+    is_main = (rank == 0)
+    log = print if is_main else (lambda *a, **kw: None)
     ds = world.dataset
     tasks = {int(ep.get("meta", {}).get("task", 0)) for ep in episodes}
     n_tasks = max(cfg.n_tasks, max(tasks) + 1)
@@ -565,40 +582,49 @@ def train(cfg, world, out, writer, episodes, demos, n_train, dev, rng, init=None
     if init is not None:
         heads.load_state_dict(init["agent"])
     T = cfg.clip_T
-    print(pretty_agent_summary(heads) + f" | clip {T} slots | tasks {sorted(tasks)}", flush=True)
-    print(f"dynamics {param_count(world.dyn) / 1e6:.2f}M finetuned at lr {cfg.dyn_lr:g}",
-          flush=True)
-    # The property Section 3.3 calls crucial, checked on the model actually about to be trained
-    # rather than assumed: perturb the agent tokens and no world output may move. If it ever did,
-    # the world model would be predicting the future from what the agent INTENDS, and every number
-    # phase 2 and phase 3 produce afterwards would be measuring a different algorithm.
-    leak = agent_tokens_are_write_only(world.dyn, device=dev)
-    if not leak["ok"]:
-        raise RuntimeError(
-            f"agent tokens are not write-only: perturbing them moved the flow head by "
-            f"{leak['world_delta']:.3e} and the proprio head by {leak['proprio_delta']:.3e} "
-            f"(agent output moved {leak['agent_delta']:.3e}). The wm_agent mask is wrong.")
-    print(f"agent tokens write-only: world delta {leak['world_delta']:.1e}, "
-          f"agent delta {leak['agent_delta']:.3f}", flush=True)
-
-    json.dump({**vars(cfg), "data": world.data_path, "agent": agent_cfg,
-               "latent_meta": world.latent_meta, "model": world.model_cfg},
-              open(out / "config.json", "w"), indent=1)
+    log(pretty_agent_summary(heads) + f" | clip {T} slots | tasks {sorted(tasks)}", flush=True)
+    log(f"dynamics {param_count(world.dyn) / 1e6:.2f}M finetuned at lr {cfg.dyn_lr:g} | gpus {world_size}",
+        flush=True)
+    if is_main:
+        leak = agent_tokens_are_write_only(world.dyn, device=dev)
+        if not leak["ok"]:
+            raise RuntimeError(
+                f"agent tokens are not write-only: perturbing them moved the flow head by "
+                f"{leak['world_delta']:.3e} and the proprio head by {leak['proprio_delta']:.3e} "
+                f"(agent output moved {leak['agent_delta']:.3e}). The wm_agent mask is wrong.")
+        log(f"agent tokens write-only: world delta {leak['world_delta']:.1e}, "
+            f"agent delta {leak['agent_delta']:.3f}", flush=True)
+        json.dump({**vars(cfg), "data": world.data_path, "agent": agent_cfg,
+                   "latent_meta": world.latent_meta, "model": world.model_cfg},
+                  open(out / "config.json", "w"), indent=1)
 
     teacher = None
     if cfg.distill:
         if init is None:
             raise ValueError("--distill keeps the --init_from policy: give one")
-        # The policy as it was before this run, on its own frozen transformer. In an online loop the
-        # refresh teaches the world model the policy's new episodes; cloning the policy's own sampled
-        # actions there narrowed it (entropy 5.2 -> 1.5 in 4 refreshes), matching its distribution does not.
         teacher = (SimpleNamespace(dyn=copy.deepcopy(world.dyn).eval().requires_grad_(False)),
                    copy.deepcopy(heads).eval().requires_grad_(False))
-        print("policy: distilled from the --init_from policy on every clip (no recorded actions)", flush=True)
+        log("policy: distilled from the --init_from policy on every clip (no recorded actions)", flush=True)
 
     fwd_model = None
     if cfg.fwd_weight > 0:
         fwd_model = ForwardModel(heads.d_in, ds.action_dim, episodes[0]["proprio"].shape[-1]).to(dev)
+
+    if world_size > 1:
+        bcast = [world.dyn, heads]
+        if fwd_model is not None:
+            bcast.append(fwd_model)
+        if teacher is not None:
+            bcast.extend([teacher[0].dyn, teacher[1]])
+        broadcast_modules(bcast, src=0)
+
+    if cfg.compile and dev.type == "cuda":
+        torch._dynamo.config.cache_size_limit = 32
+        world.dyn = torch.compile(world.dyn)
+        if teacher is not None:
+            teacher = (SimpleNamespace(dyn=torch.compile(teacher[0].dyn)), teacher[1])
+        log("torch.compile enabled on dynamics" + (" + teacher" if teacher is not None else ""), flush=True)
+
     groups = [{"params": list(heads.parameters())
                + (list(fwd_model.parameters()) if fwd_model is not None else []), "lr": cfg.lr}]
     if cfg.dyn_lr > 0:
@@ -608,33 +634,19 @@ def train(cfg, world, out, writer, episodes, demos, n_train, dev, rng, init=None
     def cosine(s):
         return 0.5 * (1.0 + math.cos(math.pi * min(s, cfg.steps) / cfg.steps))
 
-    # Cosine decay for both groups; the transformer's rate additionally ramps in over
-    # --dyn_warmup steps. At step 1 the heads are random, so the gradient they send into the
-    # shared weights is noise with respect to everything the world model knows.
     def warm(s):
         return cosine(s) * min(1.0, (s + 1) / max(1, cfg.dyn_warmup))
 
-    # Continuing trained heads (--init_from), their fresh Adam state makes the first steps full-size
-    # jolts too: they ramp in with the transformer.
     lambdas = [warm if init is not None else cosine]
     if cfg.dyn_lr > 0:
         lambdas.append(warm)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambdas)
-    # Paper Section 3: "we normalize all loss terms by running estimates of their root-mean-square
-    # (RMS)". Order fixes the normaliser slots, so it must stay stable across a resume.
     combiner = LossCombiner({"policy": cfg.bc_loss_weight, "reward": cfg.reward_weight,
                              "flow": cfg.dyn_weight, "proprio": cfg.dyn_weight * 0.3,
                              "bootstrap": cfg.dyn_weight * 0.5, "value": cfg.value_weight,
                              "forward": cfg.fwd_weight, "anchor": cfg.bc_anchor},
                             normalize=bool(cfg.loss_norm), device=dev)
     if combiner.normalizer is not None and world.loss_norm is not None:
-        # "Reuse the pretraining setting" includes the loss scales. A fresh normaliser divides each
-        # video-prediction term by its CURRENT rms, but phase 1b ended dividing the (converged,
-        # tiny) bootstrap term by the floor of its peak -- 4.3x larger on the obstacle maze. Started
-        # fresh, the self-distillation term is therefore 4.3x heavier than phase 1b left it, and the
-        # obstacle world model diverges within 200 steps (flow MSE 5e-4 -> 2e-2, with every agent
-        # loss switched off too). On the empty maze the floor is not active at the end of phase 1b,
-        # so nothing changes there.
         src = world.loss_norm
         for j, name in enumerate(("flow", "proprio", "bootstrap")):
             if j < len(src["rms_ema"]) and bool(src["initialized"][j]):
@@ -642,7 +654,7 @@ def train(cfg, world, out, writer, episodes, demos, n_train, dev, rng, init=None
                 combiner.normalizer.rms_ema[i] = src["rms_ema"][j].to(dev)
                 combiner.normalizer.rms_peak[i] = src["rms_peak"][j].to(dev)
                 combiner.normalizer.initialized[i] = True
-        print("video-prediction loss scales continued from phase 1b: " + ", ".join(
+        log("video-prediction loss scales continued from phase 1b: " + ", ".join(
             f"{n} {float(combiner.normalizer.rms_ema[combiner.slots[n]]):.2e}"
             for n in ("flow", "proprio", "bootstrap")), flush=True)
 
@@ -651,72 +663,108 @@ def train(cfg, world, out, writer, episodes, demos, n_train, dev, rng, init=None
     fwd = dict(tau_ctx=world.tau_ctx, ctx_signal=ctx_signal, emax=emax)
     term_bin = terminal_bins(heads.reward, world.continues_from_reward, dev)
     train_ids = list(range(n_train))
-    # Held-out DEMONSTRATIONS: clone accuracy against mixed-quality episodes measures how well the
-    # policy imitates noise, which is not the number anyone wants.
     val_ids = [i for i in range(n_train, len(episodes)) if episodes[i]["bc_weight"] > 0] or demos
-    policy = AgentPolicy(world.dyn, heads, window=T, tau_ctx=world.tau_ctx, k_max=world.k_max)
+    policy = AgentPolicy(unwrap_model(world.dyn), unwrap_model(heads), window=T,
+                         tau_ctx=world.tau_ctx, k_max=world.k_max)
 
     def save(path, extra):
-        torch.save({"agent": heads.state_dict(), "agent_cfg": agent_cfg,
-                    "dyn": world.dyn.state_dict(), "n_agent": cfg.n_agent,
+        torch.save({"agent": unwrap_model(heads).state_dict(), "agent_cfg": agent_cfg,
+                    "dyn": unwrap_model(world.dyn).state_dict(), "n_agent": cfg.n_agent,
                     "clip_T": T, "dyn_source": cfg.dyn,
                     "train_cfg": vars(cfg), **extra}, path)
 
-    demo_p = demonstration_weights(episodes, demos, cfg.bc_return_temp)
+    demo_p = demonstration_weights(episodes, demos, cfg.bc_return_temp, log=log)
     dyn_w = None
     if cfg.dyn_fail_weight != 1.0:
         failed = np.array([not e.get("meta", {}).get("success", True) for e in episodes[:n_train]])
         dyn_w = np.where(failed, cfg.dyn_fail_weight, 1.0)
-        print(f"video prediction: {int(failed.sum())} of {n_train} episodes failed, sampled "
-              f"x{cfg.dyn_fail_weight:g} -> {dyn_w[failed].sum() / dyn_w.sum():.0%} of the windows", flush=True)
+        log(f"video prediction: {int(failed.sum())} of {n_train} episodes failed, sampled "
+            f"x{cfg.dyn_fail_weight:g} -> {dyn_w[failed].sum() / dyn_w.sum():.0%} of the windows", flush=True)
     parts = getattr(world.dataset, "parts", None) or [world.dataset]
     online = np.arange(n_train) >= sum(len(p) for p in parts[:cfg.base_parts])
     if cfg.dyn_online_frac > 0 and online.any() and not online.all():
         w = np.where(online, cfg.dyn_online_frac / online.sum(), (1.0 - cfg.dyn_online_frac) / (~online).sum())
         dyn_w = w if dyn_w is None else dyn_w * w
-        print(f"video prediction: {cfg.dyn_online_frac:.0%} of the windows from the {int(online.sum())} "
-              f"episodes collected online (data dirs after the first)", flush=True)
+        log(f"video prediction: {cfg.dyn_online_frac:.0%} of the windows from the {int(online.sum())} "
+            f"episodes collected online (data dirs after the first)", flush=True)
     if cfg.dyn_recent_frac > 0 and cfg.dyn_recent_parts > 0:
         recent = np.arange(n_train) >= sum(len(p) for p in parts[:max(0, len(parts) - cfg.dyn_recent_parts)])
         w0 = np.ones(n_train) if dyn_w is None else dyn_w
-        # nothing to share with when every other episode already has weight 0 (e.g. the only online data IS recent)
         if w0[recent].sum() > 0 and w0[~recent].sum() > 0:
             dyn_w = np.where(recent, w0 * cfg.dyn_recent_frac / w0[recent].sum(),
                              w0 * (1.0 - cfg.dyn_recent_frac) / w0[~recent].sum())
-            print(f"video prediction: {cfg.dyn_recent_frac:.0%} of the windows from the {int(recent.sum())} "
-                  f"episodes of the newest {cfg.dyn_recent_parts} data dirs", flush=True)
+            log(f"video prediction: {cfg.dyn_recent_frac:.0%} of the windows from the {int(recent.sum())} "
+                f"episodes of the newest {cfg.dyn_recent_parts} data dirs", flush=True)
     anchor_ids, anchor_b = [], max(1, cfg.batch // 4)
     if cfg.bc_anchor > 0:
         n_base = sum(len(p) for p in parts[:cfg.base_parts])
         anchor_ids = [i for i in range(min(n_base, n_train)) if episodes[i]["bc_weight"] > 0]
         if not anchor_ids:
             raise ValueError("--bc_anchor: the --base_parts data dirs hold no demonstration")
-        print(f"cloning anchor: {len(anchor_ids)} demonstrations of the first {cfg.base_parts} data dirs, "
-              f"{anchor_b} clips per step, weight {cfg.bc_anchor:g}", flush=True)
-    run = Run(cfg, world, out, writer)
-    half = max(1, cfg.batch // 2)
+        log(f"cloning anchor: {len(anchor_ids)} demonstrations of the first {cfg.base_parts} data dirs, "
+            f"{anchor_b} clips per step, weight {cfg.bc_anchor:g}", flush=True)
+
+    store = None
+    demos_t = demo_pt = train_t = val_t = anchor_t = None
+    if cfg.gpu_sampler and dev.type == "cuda":
+        store = FastEpisodeStore(episodes, n_train, dev, drop_source_z=True)
+        demos_t, demo_pt = store.prepare_ids(demos, demo_p)
+        train_t, _ = store.prepare_ids(train_ids)
+        val_t, _ = store.prepare_ids(val_ids)
+        if anchor_ids:
+            anchor_t, _ = store.prepare_ids(anchor_ids)
+        torch.cuda.empty_cache()
+        log(f"GPU FastEpisodeStore ready ({len(store.z)} frames, {store.z.nbytes / 2**30:.2f} GiB)", flush=True)
+
+    run = Run(cfg, world, out, writer) if is_main else None
+    B_rank = max(2, cfg.batch // world_size)
+    half_rank = max(1, B_rank // 2)
+    dyn_B_rank = max(1, cfg.dyn_batch // world_size)
+    anchor_b_rank = max(1, anchor_b // world_size)
+    sched_K = cfg.sched_K if cfg.sched_K > 0 else world.model_cfg["K"]
+    demo_mask = torch.cat([torch.ones(half_rank, device=dev),
+                           torch.zeros(B_rank - half_rank, device=dev)])
+    params = [p for g in opt.param_groups for p in g["params"]]
+    sync_rng = np.random.default_rng(cfg.seed)
     t_last = time.time()
     for s in range(1, cfg.steps + 1):
         # 50 % relevant (demonstrations), 50 % uniform -- paper Section 4.1.
-        rel = sample_clips(episodes, demos, half, T, rng, dev, p=demo_p)
-        uni = sample_clips(episodes, train_ids, cfg.batch - half, T, rng, dev)
+        if store is not None:
+            rel = store.sample_clips(demos_t, half_rank, T, p_t=demo_pt)
+            uni = store.sample_clips(train_t, B_rank - half_rank, T)
+            a_clip = store.sample_clips(anchor_t, anchor_b_rank, T) if anchor_ids else None
+        else:
+            rel = sample_clips(episodes, demos, half_rank, T, rng, dev, p=demo_p)
+            uni = sample_clips(episodes, train_ids, B_rank - half_rank, T, rng, dev)
+            a_clip = sample_clips(episodes, anchor_ids, anchor_b_rank, T, rng, dev) if anchor_ids else None
         clip = {k: torch.cat([rel[k], uni[k]], 0) for k in rel}
-        demo_mask = torch.cat([torch.ones(half, device=dev),
-                               torch.zeros(cfg.batch - half, device=dev)])
+        do_log = (s % cfg.log_every == 0)
+        sync_raw = do_log and is_main
         dyn_aux = {}
         with torch.autocast("cuda", torch.bfloat16, enabled=bool(cfg.amp)):
-            noise = (torch.randn_like(clip["z"]), torch.randn_like(clip["proprio"]))
-            h = agent_forward(world, heads, clip, noise=noise, **fwd)
-            t_logits = None
-            if teacher is not None:
-                with torch.no_grad():
-                    t_logits = teacher[1].policy(agent_forward(*teacher, clip, noise=noise, **fwd).float())
+            if a_clip is not None:
+                # Fuse anchor clips into the SAME student transformer pass (zero cross-batch interaction)
+                clip_all = {k: torch.cat([clip[k], a_clip[k]], 0) for k in clip}
+                noise_all = (torch.randn_like(clip_all["z"]), torch.randn_like(clip_all["proprio"]))
+                h_all = agent_forward(world, heads, clip_all, noise=noise_all, **fwd)
+                h, h_a = h_all[:B_rank], h_all[B_rank:]
+                t_logits = None
+                if teacher is not None:
+                    with torch.no_grad():
+                        t_noise = (noise_all[0][:B_rank], noise_all[1][:B_rank])
+                        t_logits = teacher[1].policy(agent_forward(*teacher, clip, noise=t_noise, **fwd).float())
+            else:
+                noise = (torch.randn_like(clip["z"]), torch.randn_like(clip["proprio"]))
+                h = agent_forward(world, heads, clip, noise=noise, **fwd)
+                h_a = None
+                t_logits = None
+                if teacher is not None:
+                    with torch.no_grad():
+                        t_logits = teacher[1].policy(agent_forward(*teacher, clip, noise=noise, **fwd).float())
             pol, rew = agent_losses(heads, h.float(), clip, mtp=cfg.mtp, demo_mask=demo_mask,
                                     teacher_logits=t_logits)
             terms = {"policy": pol, "reward": rew}
-            if anchor_ids:
-                a_clip = sample_clips(episodes, anchor_ids, anchor_b, T, rng, dev)
-                h_a = agent_forward(world, heads, a_clip, **fwd)
+            if h_a is not None:
                 a_tgt, a_msk = mtp_targets(heads.policy.encode(a_clip["a_vec"]), a_clip["valid_a"], cfg.mtp)
                 terms["anchor"] = heads.policy.clone_loss(heads.policy(h_a.float()), a_tgt, a_msk)
             if cfg.value_weight > 0:
@@ -725,36 +773,38 @@ def train(cfg, world, out, writer, episodes, demos, n_train, dev, rng, init=None
             if fwd_model is not None:
                 terms["forward"] = fwd_model.loss(h.float(), clip)
             if cfg.dyn_weight > 0:
-                # The video-prediction loss, unchanged from pretraining and applied to windows
-                # drawn from the WHOLE collection: "the dynamics loss is applied only on the
-                # uniform sequences to avoid optimistic generations" (Section 4.1).
-                # "Reuse the pretraining setting" means the WHOLE objective phase 1b ended with:
-                # the context-noise band and scheduled sampling are what make the model survive
-                # its own rollouts, and a finetune that drops them trains that robustness away.
                 obj = world.objective
-                image_batch = rng.random() < cfg.image_batch_prob
+                image_batch = sync_rng.random() < cfg.image_batch_prob
                 T_dyn = 1 if image_batch else world.window
-                batch = sample_windows(episodes[:n_train], cfg.dyn_batch, T_dyn, rng, dev,
-                                       skip_terminal=image_batch, weights=dyn_w)
+                if store is not None:
+                    batch = store.sample_windows(dyn_B_rank, T_dyn, skip_terminal=image_batch, weights=dyn_w)
+                else:
+                    batch = sample_windows(episodes[:n_train], dyn_B_rank, T_dyn, rng, dev,
+                                           skip_terminal=image_batch, weights=dyn_w)
                 do_sched = (not image_batch
-                            and rng.random() < float(obj.get("sched_sample_prob", 0.0)))
+                            and sync_rng.random() < float(obj.get("sched_sample_prob", 0.0)))
+                p_tgt = 0 if image_batch else int(sync_rng.integers(1, T_dyn))
                 dyn_terms, dyn_aux = clean_context_loss(
                     world.dyn, batch["z"], align_actions(batch["actions"], T_dyn),
-                    p=0 if image_batch else int(rng.integers(1, T_dyn)),
-                    k_max=world.k_max, K=world.model_cfg["K"], tau_ctx=world.tau_ctx,
+                    p=p_tgt,
+                    k_max=world.k_max, K=sched_K, tau_ctx=world.tau_ctx,
                     ctx_noise_min=obj.get("ctx_noise_min") or None,
                     ctx_noise_max=obj.get("ctx_noise_max") or None, do_sched=do_sched,
-                    proprio=batch.get("proprio"), bootstrap_frac=cfg.boot_frac)
+                    proprio=batch.get("proprio"), bootstrap_frac=cfg.boot_frac,
+                    sync_aux=sync_raw)
                 terms.update({k: v for k, v in dyn_terms.items() if v is not None})
-            loss, raw = combiner(terms)
+            loss, raw = combiner(terms, sync_raw=sync_raw)
+            if world_size > 1:
+                sync_combiner(combiner, world_size)
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        params = [p for g in opt.param_groups for p in g["params"]]
+        if world_size > 1:
+            allreduce_grads(params, world_size)
         gn = torch.nn.utils.clip_grad_norm_(params, 1.0)
         opt.step()
         sched.step()
 
-        if s % cfg.log_every == 0:
+        if do_log and is_main:
             now = time.time()
             for k, x in raw.items():
                 writer.add_scalar(("bc/cross_entropy" if k == "policy" else
@@ -773,107 +823,126 @@ def train(cfg, world, out, writer, episodes, demos, n_train, dev, rng, init=None
             t_last = now
 
         if s % cfg.eval_every == 0 or s == cfg.steps:
-            m = paper_metrics(world, heads, episodes, val_ids, T=T, batch=cfg.batch,
-                              n_batches=8, rng=rng, device=dev, term_bin=term_bin,
-                              term_prob=cfg.term_prob,
-                              continues_from_reward=world.continues_from_reward, **fwd)
-            n_ev = cfg.final_eval_n if s == cfg.steps else cfg.eval_n
-            metrics = {"acc_heldout": m["acc"],
-                       "reward_heldout": {k: v for k, v in m.items() if k != "acc"}}
-            if s == cfg.steps:
-                # the trained model goes to disk before the final evaluation: an evaluation worker that runs out of
-                # memory next to a big model must not take the whole run with it
-                save(run.out / "checkpoints" / "latest.pt", {"step": s, **metrics})
-            if run.envs:
-                metrics.update(run.play(policy, n_ev, dev))
-            run.record(s, metrics, save)
-            line = f"[{time.strftime('%H:%M:%S')}] HEADS-EVAL step {s}"
-            if run.envs:
-                line += (f" greedy SR {metrics['greedy']:.4f} opt {metrics['greedy_opt']:.4f}"
-                         f" | sampled SR {metrics['sampled']:.4f} "
-                         f"opt {metrics['sampled_opt']:.4f} | return {metrics['greedy_return']:.2f}"
-                         f" / {metrics['sampled_return']:.2f} | n={n_ev}")
-            print(f"{line} | acc_heldout {m['acc']:.4f} | reward mae {m['mae']:.4f} "
-                  f"term_f1 {m['term_f1']:.4f} | {(time.time() - run.t0) / 60:.1f} min", flush=True)
-    run.finish({"demonstrations": len(demos)})
+            if is_main:
+                m = paper_metrics(world, heads, episodes, val_ids, T=T, batch=B_rank,
+                                  n_batches=8, rng=rng, device=dev, term_bin=term_bin,
+                                  term_prob=cfg.term_prob,
+                                  continues_from_reward=world.continues_from_reward,
+                                  store=store, ids_t=val_t, **fwd)
+                n_ev = cfg.final_eval_n if s == cfg.steps else cfg.eval_n
+                metrics = {"acc_heldout": m["acc"],
+                           "reward_heldout": {k: v for k, v in m.items() if k != "acc"}}
+                if s == cfg.steps:
+                    save(run.out / "checkpoints" / "latest.pt", {"step": s, **metrics})
+                if run.envs:
+                    metrics.update(run.play(policy, n_ev, dev))
+                run.record(s, metrics, save)
+                line = f"[{time.strftime('%H:%M:%S')}] HEADS-EVAL step {s}"
+                if run.envs:
+                    line += (f" greedy SR {metrics['greedy']:.4f} opt {metrics['greedy_opt']:.4f}"
+                             f" | sampled SR {metrics['sampled']:.4f} "
+                             f"opt {metrics['sampled_opt']:.4f} | return {metrics['greedy_return']:.2f}"
+                             f" / {metrics['sampled_return']:.2f} | n={n_ev}")
+                log(f"{line} | acc_heldout {m['acc']:.4f} | reward mae {m['mae']:.4f} "
+                    f"term_f1 {m['term_f1']:.4f} | {(time.time() - run.t0) / 60:.1f} min", flush=True)
+    if world_size > 1:
+        dist.barrier()
+    if is_main:
+        run.finish({"demonstrations": len(demos)})
 
 
 def main():
     cfg = parse_args()
-    torch.manual_seed(cfg.seed)
-    np.random.seed(cfg.seed)
-    torch.set_float32_matmul_precision("high")
-    dev = torch.device(cfg.device)
-    out = Path(cfg.out)
-    (out / "checkpoints").mkdir(parents=True, exist_ok=True)
-    writer = SummaryWriter(str(out / "tb"), purge_step=0)
-    init = None
-    if cfg.init_from:
-        init = torch.load(cfg.init_from, map_location="cpu", weights_only=False)
-        cfg.n_agent, cfg.clip_T = int(init["n_agent"]), int(init["clip_T"])
-    world = WorldModel(cfg.dyn, device=cfg.device, n_agent=cfg.n_agent,
-                             train=cfg.dyn_lr > 0, data=cfg.data or None)
-    if init is not None:
-        world.load_dynamics_weights(init["dyn"])
-        print(f"continuing from {cfg.init_from}: its transformer and heads", flush=True)
-    ds = world.dataset
-    if ds.proprio_dim is None:
-        raise ValueError("this world model was trained without a proprio stream; the agent reads "
-                         "one (open the dataset with a proprio mode and retrain phase 1)")
-    if cfg.clip_T <= 0:
-        # The window the dynamics model was trained on. The policy's context is also the context
-        # imagination dreams with, and the flow head only follows the actions inside the window
-        # lengths it has seen: on the gridworld recipe (seq_len 4) a dream with 7 or more past
-        # frames puts the player in the wrong cell on >90 % of the steps. A longer policy context
-        # therefore needs a phase 1b trained with a longer --data.seq_len, not a larger --clip_T.
-        cfg.clip_T = world.window
-    if cfg.clip_T > world.window:
-        print(f"WARNING: --clip_T {cfg.clip_T} exceeds the {world.window}-frame windows the "
-              f"dynamics model was trained on; phase 3 will refuse this checkpoint", flush=True)
-    if not 1 <= cfg.clip_T <= world.max_T:
-        raise ValueError(f"--clip_T {cfg.clip_T} is outside [1, max_T={world.max_T}] of this "
-                         "world model: its positional encoding does not reach that far")
+    rank, local_rank, world_size = init_dist()
+    is_main = (rank == 0)
+    log = print if is_main else (lambda *a, **kw: None)
+    try:
+        if world_size > 1:
+            cfg.device = f"cuda:{local_rank}"
+        torch.manual_seed(cfg.seed + 10007 * rank)
+        np.random.seed(cfg.seed + 10007 * rank)
+        torch.set_float32_matmul_precision("high")
+        dev = torch.device(cfg.device)
+        out = Path(cfg.out)
+        writer = None
+        if is_main:
+            (out / "checkpoints").mkdir(parents=True, exist_ok=True)
+            writer = SummaryWriter(str(out / "tb"), purge_step=0)
+        init = None
+        if cfg.init_from:
+            init = torch.load(cfg.init_from, map_location="cpu", weights_only=False)
+            cfg.n_agent, cfg.clip_T = int(init["n_agent"]), int(init["clip_T"])
+        world = WorldModel(cfg.dyn, device=cfg.device, n_agent=cfg.n_agent,
+                           train=cfg.dyn_lr > 0, data=cfg.data or None)
+        if init is not None:
+            world.load_dynamics_weights(init["dyn"])
+            log(f"continuing from {cfg.init_from}: its transformer and heads", flush=True)
+        ds = world.dataset
+        if ds.proprio_dim is None:
+            raise ValueError("this world model was trained without a proprio stream; the agent reads "
+                             "one (open the dataset with a proprio mode and retrain phase 1)")
+        if cfg.clip_T <= 0:
+            cfg.clip_T = world.window
+        if cfg.clip_T > world.window:
+            log(f"WARNING: --clip_T {cfg.clip_T} exceeds the {world.window}-frame windows the "
+                f"dynamics model was trained on; phase 3 will refuse this checkpoint", flush=True)
+        if not 1 <= cfg.clip_T <= world.max_T:
+            raise ValueError(f"--clip_T {cfg.clip_T} is outside [1, max_T={world.max_T}] of this "
+                             "world model: its positional encoding does not reach that far")
 
-    t0 = time.time()
-    check_memory_budget(ds, world.tok, dev)
-    episodes = encode_episodes(world.tok, ds, range(len(ds)))
-    if "rewards" not in episodes[0] or "terminals" not in episodes[0]:
-        raise ValueError("this dataset records no rewards/terminals, so the reward head cannot be "
-                         "trained on it")
-    n_train = int(round(len(ds) * (1.0 - cfg.val_frac)))
-    if cfg.reward_offset:
-        for ep in episodes:
-            ep["rewards"] = np.asarray(ep["rewards"], np.float32) + np.float32(cfg.reward_offset)
-        print(f"reward head learns the recorded rewards {cfg.reward_offset:+g} per step", flush=True)
-    if cfg.value_weight > 0:
-        add_returns(episodes, cfg.gamma)
-    if cfg.bc_last_part:
-        parts = getattr(ds, "parts", None) or [ds]
-        demos = list(range(len(ds) - len(parts[-1]), n_train))
-        if not demos:
-            raise ValueError("--bc_last_part: the last data dir has no training episode (it fell into "
-                             "the held-out tail; use --val_frac 0)")
-        print(f"demonstrations: all {len(demos)} training episodes of the last data dir "
-              f"(distillation of the policy that collected them)", flush=True)
-    elif cfg.bc_online_top > 0:
-        parts = getattr(ds, "parts", None) or [ds]
-        online = list(range(sum(len(p) for p in parts[:cfg.base_parts]), n_train))
-        if not online:
-            raise ValueError("--bc_online_top: no online data dir (dirs after the base) in training")
-        rets = np.array([episodes[i].get("meta", {}).get("return", -np.inf) for i in online])
-        thr = np.quantile(rets, 1.0 - cfg.bc_online_top)
-        demos = [i for i, r in zip(online, rets) if r >= thr]
-        print(f"demonstrations: the top {cfg.bc_online_top:.0%} of the {len(online)} online episodes by return "
-              f"({len(demos)}, return >= {thr:.1f}; self-imitation)", flush=True)
-    else:
-        demos = demonstration_ids(episodes, n_train, cfg.bc_frac, cfg.bc_seed,
-                                  min_return=cfg.bc_min_return)
-    print(f"data {world.data_path} encoded in {time.time() - t0:.0f}s | batch {cfg.batch}",
-          flush=True)
+        t0 = time.time()
+        check_memory_budget(ds, world.tok, dev, log=log)
+        if world_size > 1:
+            # Rank 0 writes any missing latent cache files first so other ranks read 100% from cache.
+            if is_main:
+                episodes = encode_episodes(world.tok, ds, range(len(ds)))
+            dist.barrier()
+            if not is_main:
+                episodes = encode_episodes(world.tok, ds, range(len(ds)))
+            dist.barrier()
+        else:
+            episodes = encode_episodes(world.tok, ds, range(len(ds)))
+        if "rewards" not in episodes[0] or "terminals" not in episodes[0]:
+            raise ValueError("this dataset records no rewards/terminals, so the reward head cannot be "
+                             "trained on it")
+        n_train = int(round(len(ds) * (1.0 - cfg.val_frac)))
+        if cfg.reward_offset:
+            for ep in episodes:
+                ep["rewards"] = np.asarray(ep["rewards"], np.float32) + np.float32(cfg.reward_offset)
+            log(f"reward head learns the recorded rewards {cfg.reward_offset:+g} per step", flush=True)
+        if cfg.value_weight > 0:
+            add_returns(episodes, cfg.gamma)
+        if cfg.bc_last_part:
+            parts = getattr(ds, "parts", None) or [ds]
+            demos = list(range(len(ds) - len(parts[-1]), n_train))
+            if not demos:
+                raise ValueError("--bc_last_part: the last data dir has no training episode (it fell into "
+                                 "the held-out tail; use --val_frac 0)")
+            log(f"demonstrations: all {len(demos)} training episodes of the last data dir "
+                f"(distillation of the policy that collected them)", flush=True)
+        elif cfg.bc_online_top > 0:
+            parts = getattr(ds, "parts", None) or [ds]
+            online = list(range(sum(len(p) for p in parts[:cfg.base_parts]), n_train))
+            if not online:
+                raise ValueError("--bc_online_top: no online data dir (dirs after the base) in training")
+            rets = np.array([episodes[i].get("meta", {}).get("return", -np.inf) for i in online])
+            thr = np.quantile(rets, 1.0 - cfg.bc_online_top)
+            demos = [i for i, r in zip(online, rets) if r >= thr]
+            log(f"demonstrations: the top {cfg.bc_online_top:.0%} of the {len(online)} online episodes by return "
+                f"({len(demos)}, return >= {thr:.1f}; self-imitation)", flush=True)
+        else:
+            demos = demonstration_ids(episodes, n_train, cfg.bc_frac, cfg.bc_seed,
+                                      log=log, min_return=cfg.bc_min_return)
+        log(f"data {world.data_path} encoded in {time.time() - t0:.0f}s | batch {cfg.batch}",
+            flush=True)
 
-    rng = np.random.default_rng(cfg.seed)
-    train(cfg, world, out, writer, episodes, demos, n_train, dev, rng, init=init)
-    writer.close()
+        rng = np.random.default_rng(cfg.seed + 10007 * rank)
+        train(cfg, world, out, writer, episodes, demos, n_train, dev, rng, init=init,
+              rank=rank, world_size=world_size)
+        if writer is not None:
+            writer.close()
+    finally:
+        cleanup_dist()
 
 
 if __name__ == "__main__":

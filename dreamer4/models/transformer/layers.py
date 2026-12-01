@@ -104,17 +104,22 @@ class SpaceAttention(nn.Module):
             (B, T, S, D)
         """
         B, T, S, D = x.shape
-        assert S == self.S, f"Expected S={self.S}, got {S}"
+        assert S <= self.S, f"Expected S<={self.S}, got {S}"
 
         # Flatten batch and time: (B*T, S, D)
         x_flat = x.reshape(B * T, S, D)
 
+        # World-only prefix (omitting trailing write-only agent tokens) has an all-True mask
+        mask = None if S < self.S else self.attn_mask
+        if mask is not None:
+            mask = mask.expand(B * T, -1, -1, -1)
+
         # Apply attention with modality mask and spatial RoPE
         y_flat = self.attn(
             x_flat,
-            attn_mask=self.attn_mask.expand(B * T, -1, -1, -1), # (B*T, 1, S, S)
-            rope_cos=self.rope_cos,
-            rope_sin=self.rope_sin,
+            attn_mask=mask,
+            rope_cos=self.rope_cos[:S],
+            rope_sin=self.rope_sin[:S],
         )
 
         return y_flat.reshape(B, T, S, D)

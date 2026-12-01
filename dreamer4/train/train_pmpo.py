@@ -45,9 +45,14 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.distributed as dist
 from torch.utils.tensorboard import SummaryWriter
 
 from dreamer4.agent_eval import evaluate, make_eval_envs
+from dreamer4.train.fast_rollout import FastRolloutRunner
+from dreamer4.train.fast_utils import (
+    allreduce_grads, broadcast_modules, cleanup_dist, init_dist, unwrap_model,
+)
 from dreamer4.data import open_video_dataset
 from dreamer4.models.agent_heads import build_agent_heads, terminal_bins
 from dreamer4.models.world_model import (AgentPolicy, WorldModel, dream_context,
@@ -73,21 +78,22 @@ class DemoStarts:
     """
 
     def __init__(self, episodes, *, window, rng=None, online_from=None, online_frac=0.0, recent_from=None,
-                 recent_frac=0.0):
+                 recent_frac=0.0, start_max_t=0, start_fail_weight=1.0):
         """``online_frac`` > 0 draws that fraction of the starts from episodes ``online_from`` onwards
         (the ones an online loop collected with recent policies), the rest from the earlier ones.
         ``recent_frac`` > 0 then gives episodes ``recent_from`` onwards (the newest collections, the
-        current policy's own states) that share of the starts."""
+        current policy's own states) that share of the starts. ``start_max_t`` > 0 caps start frame index
+        so dreams begin inside the active manipulation window rather than dead post-failure tails."""
         self.window = int(window)
         z, proprio, into, task, local = [], [], [], [], []
         offset = 0
-        late, recent = [], []
+        late, recent, failed = [], [], []
         for e_idx, ep in enumerate(episodes):
             n = ep["z"].shape[0]
-            # The last frame of an episode that ENDED is not a start: there is nothing left to do
-            # from it.
             ended = "terminals" in ep and len(ep["terminals"]) and bool(ep["terminals"][-1])
             keep = n - 1 if ended else n
+            if start_max_t > 0:
+                keep = min(keep, int(start_max_t) + 1)
             if keep <= 0:
                 continue
             z.append(ep["z"])
@@ -95,28 +101,33 @@ class DemoStarts:
             led = np.zeros((n, ep["actions"].shape[-1]), np.float32)   # action that led INTO each frame
             led[1:] = ep["actions"][:n - 1]
             into.append(led)
-            # The paper's task indicator, recorded per episode by a multi-task collector.
             task.append(np.full(n, int(ep.get("meta", {}).get("task", 0)), np.int64))
             local.append((offset, keep))
             late.append(online_from is not None and e_idx >= online_from)
             recent.append(recent_from is not None and e_idx >= recent_from)
+            failed.append(not ep.get("meta", {}).get("success", True))
             offset += n
         self.z = torch.cat(z)
         self.proprio = np.concatenate(proprio)
         self.into = np.concatenate(into)
         self.task = np.concatenate(task)
-        # Global index of every legal start, and the episode offset it belongs to, so a window can
-        # be clamped at its own episode's first frame rather than the array's.
         self.index = np.concatenate([np.arange(o, o + k) for o, k in local])
         self.base = np.concatenate([np.full(k, o) for o, k in local])
         self.rng = rng or np.random.default_rng(0)
         self.p = None
+        if start_fail_weight != 1.0:
+            is_fail = np.concatenate([np.full(k, flag) for (o, k), flag in zip(local, failed)])
+            if is_fail.any() and not is_fail.all():
+                w = np.where(is_fail, float(start_fail_weight), 1.0)
+                self.p = w / w.sum()
         is_late = np.concatenate([np.full(k, flag) for (o, k), flag in zip(local, late)])
         if online_frac > 0 and is_late.any() and not is_late.all():
-            self.p = np.where(is_late, online_frac / is_late.sum(), (1.0 - online_frac) / (~is_late).sum())
+            w0 = np.ones(len(self.index), np.float64) if self.p is None else self.p
+            if w0[is_late].sum() > 0 and w0[~is_late].sum() > 0:
+                self.p = np.where(is_late, w0 * online_frac / w0[is_late].sum(),
+                                  w0 * (1.0 - online_frac) / w0[~is_late].sum())
         is_recent = np.concatenate([np.full(k, flag) for (o, k), flag in zip(local, recent)])
         w0 = np.full(len(self.index), 1.0 / len(self.index)) if self.p is None else self.p
-        # nothing to share with when every other start already has weight 0
         if recent_frac > 0 and w0[is_recent].sum() > 0 and w0[~is_recent].sum() > 0:
             self.p = np.where(is_recent, w0 * recent_frac / w0[is_recent].sum(),
                               w0 * (1.0 - recent_frac) / w0[~is_recent].sum())
@@ -222,6 +233,7 @@ class Imagination:
         self.policy_params = list(heads.policy.parameters())
         self.value_params = list(heads.value.parameters())
         self.ckpt = ckpt
+        self.fast_runner = None
 
     def decode_reward(self, probs):
         """The scalar reward a dream pays, from the reward head's distribution over bins.
@@ -257,6 +269,9 @@ class Imagination:
     @torch.no_grad()
     def rollout(self, starts_batch, *, horizon, K, term_prob, keep_proprio=False):
         """``keep_proprio``: also return the dreamed proprio of every frame (``proprio``, standardised)."""
+        if self.fast_runner is not None:
+            return self.fast_runner.rollout(self, starts_batch, horizon=horizon, K=K,
+                                            term_prob=term_prob, keep_proprio=keep_proprio)
         world, heads, dev = self.world, self.heads, self.device
         B = len(starts_batch["z"])
         D = world.action_vec_dim
@@ -441,7 +456,7 @@ class Imagination:
     def save(self, path, extra):
         torch.save({**{k: v for k, v in self.ckpt.items()
                        if k in ("agent_cfg", "dyn", "n_agent", "clip_T", "dyn_source")},
-                    "agent": self.heads.state_dict(), "train_cfg": vars(self.cfg), **extra}, path)
+                    "agent": unwrap_model(self.heads).state_dict(), "train_cfg": vars(self.cfg), **extra}, path)
 
 
 def select_key(ev):
@@ -551,6 +566,16 @@ def parse_args():
     ap.add_argument("--amp", type=int, default=1, help="bf16 autocast (no grad scaler needed)")
     ap.add_argument("--compile", type=int, default=1,
                     help="torch.compile the dynamics model: 0.57 -> 0.33 s per update for ~30 s of warm-up")
+    ap.add_argument("--fast_rollout", type=int, default=1,
+                    help="1 = static-shape compiled FastRolloutRunner (fused QKV, grouped GQA, S_world denoising, zero CPU syncs)")
+    ap.add_argument("--fp8_rollout", type=int, default=0,
+                    help="1 = static-scale FP8 linear layers inside FastRolloutRunner (Ada/Hopper)")
+    ap.add_argument("--dream_epochs", type=int, default=1,
+                    help="gradient updates per imagined batch (with kl_old trust region when > 1)")
+    ap.add_argument("--start_max_t", type=int, default=0,
+                    help="> 0: cap dream start frame index to [0, start_max_t] (avoids dead post-failure tails)")
+    ap.add_argument("--start_fail_weight", type=float, default=1.0,
+                    help="> 1: oversample failed episodes as dream starts")
     return ap.parse_args()
 
 
@@ -569,219 +594,248 @@ def load_agent(cfg, dev):
 
 def main():
     cfg = parse_args()
-    torch.manual_seed(cfg.seed)
-    np.random.seed(cfg.seed)
-    torch.set_float32_matmul_precision("high")             # tf32 matmuls
-    dev = torch.device(cfg.device)
-    out = Path(cfg.out)
-    (out / "checkpoints").mkdir(parents=True, exist_ok=True)
+    rank, local_rank, world_size = init_dist()
+    is_main = (rank == 0)
+    log = print if is_main else (lambda *a, **kw: None)
+    try:
+        if world_size > 1:
+            cfg.device = f"cuda:{local_rank}"
+        torch.manual_seed(cfg.seed + 10007 * rank)
+        np.random.seed(cfg.seed + 10007 * rank)
+        torch.set_float32_matmul_precision("high")             # tf32 matmuls
+        dev = torch.device(cfg.device)
+        out = Path(cfg.out)
+        if is_main:
+            (out / "checkpoints").mkdir(parents=True, exist_ok=True)
 
-    world, agent = load_agent(cfg, dev)
-    if agent.clip_T > world.window:
-        raise ValueError(
-            f"this phase-2 checkpoint reads a {agent.clip_T}-slot context, but the dynamics model "
-            f"was trained on {world.window}-frame windows: dreamed with {agent.clip_T - 1} past "
-            f"frames it stops following the actions (the player lands in the wrong cell on >90 % "
-            f"of the steps), so the policy would be optimised inside a broken simulator. Rerun "
-            f"phase 2 with --clip_T <= {world.window}, or train phase 1b with a longer "
-            f"--data.seq_len.")
-    if cfg.horizon <= 0:
-        longest = max(world.dataset.episode_frames(i) for i in range(len(world.dataset))) - 1
-        cfg.horizon = longest if longest > 0 else 40
-    json.dump({**vars(cfg), "data": world.data_path}, open(out / "config.json", "w"), indent=1)
-    if cfg.compile:
-        world.dyn = torch.compile(world.dyn, dynamic=True)
-    print(f"warm start from {cfg.init_from}, KL prior from {cfg.prior_from or cfg.init_from}", flush=True)
+        world, agent = load_agent(cfg, dev)
+        if agent.clip_T > world.window:
+            raise ValueError(
+                f"this phase-2 checkpoint reads a {agent.clip_T}-slot context, but the dynamics model "
+                f"was trained on {world.window}-frame windows: dreamed with {agent.clip_T - 1} past "
+                f"frames it stops following the actions (the player lands in the wrong cell on >90 % "
+                f"of the steps), so the policy would be optimised inside a broken simulator. Rerun "
+                f"phase 2 with --clip_T <= {world.window}, or train phase 1b with a longer "
+                f"--data.seq_len.")
+        if cfg.horizon <= 0:
+            longest = max(world.dataset.episode_frames(i) for i in range(len(world.dataset))) - 1
+            cfg.horizon = longest if longest > 0 else 40
+        if is_main:
+            json.dump({**vars(cfg), "data": world.data_path}, open(out / "config.json", "w"), indent=1)
 
-    opt = torch.optim.AdamW([{"params": agent.policy_params, "lr": cfg.lr},
-                             {"params": agent.value_params, "lr": cfg.value_lr}], weight_decay=0.0)
-    base_lrs = [cfg.lr, cfg.value_lr]
+        if world_size > 1:
+            broadcast_modules([agent.heads, agent.prior], src=0)
 
-    rng = np.random.default_rng(cfg.seed)
-    real_env, starts = None, None
-    if cfg.real_env > 0:
-        # Model-free control: real episodes instead of dreams, seeds clear of every evaluation's.
-        real_env = make_eval_envs(world.env_spec, cfg.real_env)
-        cfg.horizon = real_env.max_steps
-        mix = (f", each batch followed by {cfg.dream_per_real} updates on {cfg.dream_horizon}-step dreams "
-               f"that start from its frames" if cfg.dream_per_real else " (no imagination)")
-        print(f"REAL-ENV rollouts: {cfg.real_env} episodes of {cfg.horizon} steps per update{mix}", flush=True)
-    else:
-        parts = getattr(world.dataset, "parts", None) or [world.dataset]
-        recent_from = sum(len(p) for p in parts[:max(0, len(parts) - cfg.start_recent_parts)])
-        starts = DemoStarts(encode_episodes(world.tok, world.dataset, range(len(world.dataset))),
-                            window=agent.clip_T, rng=rng,
-                            online_from=sum(len(p) for p in parts[:cfg.base_parts]),
-                            online_frac=cfg.start_online_frac,
-                            recent_from=recent_from, recent_frac=cfg.start_recent_frac)
-        print(f"dream starts: {len(starts.index)} contexts of {agent.clip_T} frames from "
-              f"{world.data_path} | horizon {cfg.horizon}", flush=True)
-        if cfg.start_recent_frac > 0:
-            print(f"dream starts: {cfg.start_recent_frac:.0%} from the {len(world.dataset) - recent_from} episodes "
-                  f"of the newest {cfg.start_recent_parts} data dirs", flush=True)
-    recorded = None
-    if cfg.real_data:
-        rds = open_video_dataset(cfg.real_data, proprio=world.proprio_mode, actions=True)
-        with torch.autocast("cuda", torch.bfloat16, enabled=bool(cfg.amp)):
-            recorded = agent.recorded_rollout(encode_episodes(world.tok, rds, range(len(rds))))
-        print(f"recorded batch: {len(rds)} episodes of {cfg.real_data} (success {recorded['success']:.2f}), "
-              f"every {cfg.real_every}th update", flush=True)
-    eval_envs = make_eval_envs(world.env_spec, cfg.eval_envs) if world.env_spec else []
-    if not eval_envs:
-        print("no env_spec in this dataset: real-env evaluation is skipped and no best.pt is "
-              "written", flush=True)
-    eval_policy = agent.eval_policy()
-    # A rerun into the same --out replaces everything: the metrics file is truncated and
-    # TensorBoard purges from step 0, so the two never disagree about which run they describe.
-    mf = open(out / "metrics.jsonl", "w", buffering=1)
-    writer = SummaryWriter(str(out / "tb"), purge_step=0)
-    tb_names = {"dream_success": "dream/success_rate", "dream_return": "dream/return",
-                "value_loss": "critic/value_loss",
-                "grad_norm": "train/grad_norm", "entropy": "policy/entropy",
-                "kl_to_prior": "policy/kl_to_bc_prior", "pos_frac": "pmpo/positive_adv_frac",
-                "dreams": "dream/imagined_episodes", "it_s": "train/steps_per_sec_cumulative"}
-    t_last = s_last = None
+        use_fast = (bool(cfg.fast_rollout) and cfg.real_env == 0 and dev.type == "cuda"
+                    and world.dyn.d_proprio is not None and world.dyn.n_agent > 0)
+        if use_fast:
+            agent.fast_runner = FastRolloutRunner(
+                world, agent.heads, clip_T=agent.clip_T, device=dev,
+                compile_graphs=bool(cfg.compile), fp8=bool(cfg.fp8_rollout))
+            log(f"FastRolloutRunner enabled (compile={cfg.compile}, fp8={cfg.fp8_rollout}, gpus={world_size})",
+                flush=True)
+        elif cfg.compile:
+            world.dyn = torch.compile(world.dyn, dynamic=True)
+        log(f"warm start from {cfg.init_from}, KL prior from {cfg.prior_from or cfg.init_from}", flush=True)
 
-    B, H = (cfg.real_env or cfg.batch), cfg.horizon
-    # best starts BELOW every reachable success rate, so a policy that never succeeds still writes
-    # best.pt and the script's resume check cannot mark the phase done with a missing artifact.
-    collected, n_real, best = 0, 0, -1.0
+        opt = torch.optim.AdamW([{"params": agent.policy_params, "lr": cfg.lr},
+                                 {"params": agent.value_params, "lr": cfg.value_lr}], weight_decay=0.0)
+        base_lrs = [cfg.lr, cfg.value_lr]
+        all_params = agent.policy_params + agent.value_params
 
-    def used():
-        """Episodes learned from so far, as the logs report them: REAL ones whenever there are any."""
-        return n_real if real_env is not None else collected * B
-    last_eval, best_eval = {}, {}
-    t0 = time.time()
-    for step in range(cfg.steps):
-        do_log = step % cfg.log_every == 0
-        frac = step / max(1, cfg.steps - 1)
-        for group, lr0 in zip(opt.param_groups, base_lrs):
-            group["lr"] = lr0 * (1.0 - frac) + cfg.lr_final * frac
-
-        # On-policy: one fresh batch of dreams (or real episodes) per update. With --dream_per_real the
-        # real batches alternate with short dreams that start from the newest batch's own frames.
-        is_real = real_env is not None and step % (cfg.dream_per_real + 1) == 0
-        with torch.autocast("cuda", torch.bfloat16, enabled=bool(cfg.amp)):
-            if is_real:
-                roll = agent.real_rollout(real_env, seed=10_000_000 + step * real_env.n,
-                                          keep=cfg.dream_per_real > 0)
-                n_real += real_env.n
-                if cfg.dream_per_real:
-                    starts = DemoStarts(roll.pop("episodes"), window=agent.clip_T, rng=rng)
-            elif real_env is not None:
-                roll = agent.rollout(starts.sample(cfg.batch), horizon=cfg.dream_horizon, K=cfg.K,
-                                     term_prob=cfg.term_prob)
-            elif recorded is not None and step % cfg.real_every == cfg.real_every - 1:
-                roll = recorded
+        rng = np.random.default_rng(cfg.seed + 10007 * rank)
+        real_env, starts = None, None
+        if cfg.real_env > 0:
+            if world_size > 1:
+                raise ValueError("--real_env is single-GPU only")
+            real_env = make_eval_envs(world.env_spec, cfg.real_env)
+            cfg.horizon = real_env.max_steps
+            mix = (f", each batch followed by {cfg.dream_per_real} updates on {cfg.dream_horizon}-step dreams "
+                   f"that start from its frames" if cfg.dream_per_real else " (no imagination)")
+            log(f"REAL-ENV rollouts: {cfg.real_env} episodes of {cfg.horizon} steps per update{mix}", flush=True)
+        else:
+            parts = getattr(world.dataset, "parts", None) or [world.dataset]
+            recent_from = sum(len(p) for p in parts[:max(0, len(parts) - cfg.start_recent_parts)])
+            if world_size > 1:
+                if is_main:
+                    eps = encode_episodes(world.tok, world.dataset, range(len(world.dataset)))
+                dist.barrier()
+                if not is_main:
+                    eps = encode_episodes(world.tok, world.dataset, range(len(world.dataset)))
+                dist.barrier()
             else:
-                roll = agent.rollout(starts.sample(B), horizon=H, K=cfg.K, term_prob=cfg.term_prob)
-        collected += 1
-
-        alive = roll["alive"]
-        Hr = roll["actions"].shape[1]          # the batch's own horizon (a recorded batch is longer)
-        rewards_in = torch.cat([roll["rewards"], torch.zeros_like(roll["rewards"][:, :1])], 1)
-        gates_in = torch.cat([roll["continues"][:, 1:], torch.ones_like(roll["continues"][:, :1])], 1)
-        # States the policy really ACTED from. The frame a dream ends on is occupied (its value,
-        # zero, is a legitimate critic target) but nothing is done from it: the action the rollout
-        # samples there is never executed, and its advantage is just -v(terminal). Eq. 11 only uses
-        # the SIGN of the advantage, so that one junk transition per finished dream would push a
-        # real action up or down at full weight -- in features that sit next to those of the
-        # states adjacent to the goal, which is where the damage showed (greedy success 1.000 ->
-        # 0.988 on the empty maze, every failure a loop one or two cells from the goal).
-        keep = (alive[:, :Hr] > 0) & (roll["continues"][:, :Hr] > 0)
-        drop = cfg.adv_drop_frac
-        if cfg.adv_drop_final >= 0:
-            drop += (cfg.adv_drop_final - drop) * min(1.0, step / max(1, cfg.adv_drop_steps))
-        pol = agent.heads.policy
-        with torch.no_grad():
-            plg = agent.prior_logits(roll, Hr)
-
-        # --epochs > 1 (real batches only): several updates on one batch, each later one held near the
-        # policy that played it by a KL of weight --kl_old.
-        old_lg = None
-        for _ in range(cfg.epochs if is_real else 1):
+                eps = encode_episodes(world.tok, world.dataset, range(len(world.dataset)))
+            starts = DemoStarts(eps, window=agent.clip_T, rng=rng,
+                                online_from=sum(len(p) for p in parts[:cfg.base_parts]),
+                                online_frac=cfg.start_online_frac,
+                                recent_from=recent_from, recent_frac=cfg.start_recent_frac,
+                                start_max_t=cfg.start_max_t, start_fail_weight=cfg.start_fail_weight)
+            log(f"dream starts: {len(starts.index)} contexts of {agent.clip_T} frames from "
+                f"{world.data_path} | horizon {cfg.horizon}"
+                + (f" | max_t {cfg.start_max_t}" if cfg.start_max_t > 0 else "")
+                + (f" | fail_w {cfg.start_fail_weight:g}" if cfg.start_fail_weight != 1.0 else ""), flush=True)
+            if cfg.start_recent_frac > 0:
+                log(f"dream starts: {cfg.start_recent_frac:.0%} from the {len(world.dataset) - recent_from} episodes "
+                    f"of the newest {cfg.start_recent_parts} data dirs", flush=True)
+        recorded = None
+        if cfg.real_data:
+            rds = open_video_dataset(cfg.real_data, proprio=world.proprio_mode, actions=True)
             with torch.autocast("cuda", torch.bfloat16, enabled=bool(cfg.amp)):
-                lg, vlogits, v = agent.score(roll)
-            targets = compute_lambda_returns(rewards_in, v.detach(), gates_in, gamma=cfg.gamma,
-                                             lam=cfg.lam)
-            value_loss = agent.value_loss(vlogits, targets, alive)
+                recorded = agent.recorded_rollout(encode_episodes(world.tok, rds, range(len(rds))))
+            log(f"recorded batch: {len(rds)} episodes of {cfg.real_data} (success {recorded['success']:.2f}), "
+                f"every {cfg.real_every}th update", flush=True)
 
-            # PMPO (Eq. 11): sign-of-advantage policy term plus the reverse KL to the frozen prior.
-            adv = targets[:, :Hr] - v.detach()[:, :Hr]
-            coeff, pinfo = pmpo_coeffs(adv[keep], alpha=cfg.alpha, drop_frac=drop)
-            lp = pol.log_prob(lg[:, :Hr], roll["actions"])[keep]
-            kl = pol.kl(lg[:, :Hr], plg)[keep]
-            loss = cfg.value_weight * value_loss + (coeff * lp).sum() + cfg.beta * kl.mean()
-            if old_lg is None:
-                old_lg = lg[:, :Hr].detach()
-            else:
-                loss = loss + cfg.kl_old * pol.kl(old_lg, lg[:, :Hr])[keep].mean()
+        eval_envs = []
+        if is_main and world.env_spec and cfg.eval_n > 0:
+            eval_envs = make_eval_envs(world.env_spec, cfg.eval_envs)
+        elif is_main:
+            log("real-env evaluation inside train_pmpo skipped (eval_n=0 or no env_spec); saving latest.pt",
+                flush=True)
+        eval_policy = agent.eval_policy() if is_main else None
+        mf = open(out / "metrics.jsonl", "w", buffering=1) if is_main else None
+        writer = SummaryWriter(str(out / "tb"), purge_step=0) if is_main else None
+        tb_names = {"dream_success": "dream/success_rate", "dream_return": "dream/return",
+                    "value_loss": "critic/value_loss",
+                    "grad_norm": "train/grad_norm", "entropy": "policy/entropy",
+                    "kl_to_prior": "policy/kl_to_bc_prior", "pos_frac": "pmpo/positive_adv_frac",
+                    "dreams": "dream/imagined_episodes", "it_s": "train/steps_per_sec_cumulative"}
+        t_last = s_last = None
 
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            if cfg.clip_split:
-                gn = torch.nn.utils.clip_grad_norm_(agent.policy_params, cfg.grad_clip)
-                torch.nn.utils.clip_grad_norm_(agent.value_params, cfg.grad_clip)
-            else:
-                gn = torch.nn.utils.clip_grad_norm_(agent.policy_params + agent.value_params, cfg.grad_clip)
-            opt.step()
+        B_global, H = (cfg.real_env or cfg.batch), cfg.horizon
+        B_rank = max(1, B_global // world_size)
+        collected, n_real, best = 0, 0, -1.0
 
-        if do_log:
-            pinfo["entropy"] = float(pol.entropy(lg[:, :Hr])[keep].mean().detach())
-            pinfo["kl_to_prior"] = float(kl.mean().detach())
-            rec = {"step": step, "dreams": used(), "wall_s": round(time.time() - t0, 1),
-                   "dream_success": roll["success"],
-                   "dream_return": float(roll["rewards"].sum(1).mean()), "value_loss": value_loss.item(),
-                   "grad_norm": float(gn), "it_s": (step + 1) / max(time.time() - t0, 1e-9),
-                   **{k: float(x) for k, x in pinfo.items()}}
-            mf.write(json.dumps(rec) + "\n")
-            for k, x in rec.items():
-                if k not in ("step", "wall_s"):
-                    writer.add_scalar(tb_names.get(k, f"pmpo/{k}"), float(x), step)
-            # it_s above is (step+1)/elapsed -- cumulative, so it cannot show a slowdown
-            now = time.time()
-            if t_last is not None and now > t_last:
-                writer.add_scalar("train/steps_per_sec_inst", (step - s_last) / (now - t_last), step)
-            t_last, s_last = now, step
-            print(f"[{time.strftime('%H:%M:%S')}] step {step}/{cfg.steps} "
-                  f"{'real' if is_real else 'dream'}SR {roll['success']:.2f} "
-                  f"{'real' if is_real else 'dream'}R {rec['dream_return']:.2f} "
-                  f"vloss {rec['value_loss']:.4f} "
-                  f"H {pinfo['entropy']:.2f} kl {pinfo['kl_to_prior']:.3f} "
-                  f"gn {float(gn):.1f} {rec['it_s']:.2f}it/s", flush=True)
+        def used():
+            return n_real if real_env is not None else collected * B_rank * world_size
 
-        if eval_envs and ((step + 1) % cfg.eval_every == 0 or step == cfg.steps - 1):
-            kw = dict(tok=world.tok, proprio_from_info=world.proprio_from_info, n=cfg.eval_n,
-                      seed=cfg.eval_seed, device=dev)
-            g = evaluate(eval_policy, eval_envs, greedy=True, **kw)
-            s = evaluate(eval_policy, eval_envs, greedy=False, **kw)
-            last_eval = {"step": step + 1, "dreams": used(), "greedy": g[0], "sampled": s[0],
-                         "greedy_opt": g[2], "sampled_opt": s[2], "greedy_return": g[3],
-                         "sampled_return": s[3], "eval_n": cfg.eval_n}
-            print(f"PMPO-EVAL {out.name} step {step + 1} dreams {used()} "
-                  f"greedy SR {g[0]:.4f} opt {g[2]:.4f} | sampled SR {s[0]:.4f} opt {s[2]:.4f} "
-                  f"| return {g[3]:.2f} / {s[3]:.2f} | n={cfg.eval_n} | "
-                  f"{(time.time() - t0) / 60:.1f} min", flush=True)
-            for k, x in (("greedy_sr", g[0]), ("greedy_opt", g[2]), ("greedy_return", g[3]),
-                         ("sampled_sr", s[0]), ("sampled_opt", s[2]), ("sampled_return", s[3])):
-                writer.add_scalar(f"eval/{k}", x, step + 1)
-            writer.flush()
-            agent.save(out / "checkpoints" / "latest.pt", last_eval)
-            # best.pt: the highest greedy success rate, ties broken by the shorter path, then by the
-            # return (envs without a shortest path, e.g. a dense-reward arm task where every policy
-            # succeeds) -- the first checkpoint to reach 100 % is rarely the best one
-            if select_key(last_eval) > select_key(best_eval):
-                best = g[0]
-                best_eval = last_eval
-                agent.save(out / "checkpoints" / "best.pt", last_eval)
+        last_eval, best_eval = {}, {}
+        t0 = time.time()
+        for step in range(cfg.steps):
+            do_log = (step % cfg.log_every == 0)
+            frac = step / max(1, cfg.steps - 1)
+            for group, lr0 in zip(opt.param_groups, base_lrs):
+                group["lr"] = lr0 * (1.0 - frac) + cfg.lr_final * frac
 
-    wall = time.time() - t0
-    json.dump({"steps": cfg.steps, "wall_s": round(wall, 1), "dreams": used(),
-               "best_greedy_sr": best, "best": best_eval, "final": last_eval},
-              open(out / "final.json", "w"), indent=1)
-    print(f"PMPO-DONE {out.name} best greedy SR {best:.4f} | {wall / 60:.2f} min", flush=True)
-    mf.close()
-    writer.close()
+            is_real = real_env is not None and step % (cfg.dream_per_real + 1) == 0
+            with torch.autocast("cuda", torch.bfloat16, enabled=bool(cfg.amp)):
+                if is_real:
+                    roll = agent.real_rollout(real_env, seed=10_000_000 + step * real_env.n,
+                                              keep=cfg.dream_per_real > 0)
+                    n_real += real_env.n
+                    if cfg.dream_per_real:
+                        starts = DemoStarts(roll.pop("episodes"), window=agent.clip_T, rng=rng)
+                elif real_env is not None:
+                    roll = agent.rollout(starts.sample(B_rank), horizon=cfg.dream_horizon, K=cfg.K,
+                                         term_prob=cfg.term_prob)
+                elif recorded is not None and step % cfg.real_every == cfg.real_every - 1:
+                    roll = recorded
+                else:
+                    roll = agent.rollout(starts.sample(B_rank), horizon=H, K=cfg.K, term_prob=cfg.term_prob)
+            collected += 1
+
+            alive = roll["alive"]
+            Hr = roll["actions"].shape[1]
+            rewards_in = torch.cat([roll["rewards"], torch.zeros_like(roll["rewards"][:, :1])], 1)
+            gates_in = torch.cat([roll["continues"][:, 1:], torch.ones_like(roll["continues"][:, :1])], 1)
+            keep = (alive[:, :Hr] > 0) & (roll["continues"][:, :Hr] > 0)
+            drop = cfg.adv_drop_frac
+            if cfg.adv_drop_final >= 0:
+                drop += (cfg.adv_drop_final - drop) * min(1.0, step / max(1, cfg.adv_drop_steps))
+            pol = agent.heads.policy
+            with torch.no_grad():
+                plg = agent.prior_logits(roll, Hr)
+
+            old_lg = None
+            n_ep = cfg.epochs if is_real else max(1, cfg.dream_epochs)
+            for _ in range(n_ep):
+                with torch.autocast("cuda", torch.bfloat16, enabled=bool(cfg.amp)):
+                    lg, vlogits, v = agent.score(roll)
+                targets = compute_lambda_returns(rewards_in, v.detach(), gates_in, gamma=cfg.gamma,
+                                                 lam=cfg.lam)
+                value_loss = agent.value_loss(vlogits, targets, alive)
+
+                adv = targets[:, :Hr] - v.detach()[:, :Hr]
+                coeff, pinfo = pmpo_coeffs(adv[keep], alpha=cfg.alpha, drop_frac=drop)
+                lp = pol.log_prob(lg[:, :Hr], roll["actions"])[keep]
+                kl = pol.kl(lg[:, :Hr], plg)[keep]
+                loss = cfg.value_weight * value_loss + (coeff * lp).sum() + cfg.beta * kl.mean()
+                if old_lg is None:
+                    old_lg = lg[:, :Hr].detach()
+                else:
+                    loss = loss + cfg.kl_old * pol.kl(old_lg, lg[:, :Hr])[keep].mean()
+
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                if world_size > 1:
+                    allreduce_grads(all_params, world_size)
+                if cfg.clip_split:
+                    gn = torch.nn.utils.clip_grad_norm_(agent.policy_params, cfg.grad_clip)
+                    torch.nn.utils.clip_grad_norm_(agent.value_params, cfg.grad_clip)
+                else:
+                    gn = torch.nn.utils.clip_grad_norm_(all_params, cfg.grad_clip)
+                opt.step()
+
+            if do_log and is_main:
+                pinfo["entropy"] = float(pol.entropy(lg[:, :Hr])[keep].mean().detach())
+                pinfo["kl_to_prior"] = float(kl.mean().detach())
+                rec = {"step": step, "dreams": used(), "wall_s": round(time.time() - t0, 1),
+                       "dream_success": roll["success"],
+                       "dream_return": float(roll["rewards"].sum(1).mean()), "value_loss": value_loss.item(),
+                       "grad_norm": float(gn), "it_s": (step + 1) / max(time.time() - t0, 1e-9),
+                       **{k: float(x) for k, x in pinfo.items()}}
+                mf.write(json.dumps(rec) + "\n")
+                for k, x in rec.items():
+                    if k not in ("step", "wall_s"):
+                        writer.add_scalar(tb_names.get(k, f"pmpo/{k}"), float(x), step)
+                now = time.time()
+                if t_last is not None and now > t_last:
+                    writer.add_scalar("train/steps_per_sec_inst", (step - s_last) / (now - t_last), step)
+                t_last, s_last = now, step
+                log(f"[{time.strftime('%H:%M:%S')}] step {step}/{cfg.steps} "
+                    f"{'real' if is_real else 'dream'}SR {roll['success']:.2f} "
+                    f"{'real' if is_real else 'dream'}R {rec['dream_return']:.2f} "
+                    f"vloss {rec['value_loss']:.4f} "
+                    f"H {pinfo['entropy']:.2f} kl {pinfo['kl_to_prior']:.3f} "
+                    f"gn {float(gn):.1f} {rec['it_s']:.2f}it/s", flush=True)
+
+            if is_main and ((step + 1) % cfg.eval_every == 0 or step == cfg.steps - 1):
+                if eval_envs:
+                    kw = dict(tok=world.tok, proprio_from_info=world.proprio_from_info, n=cfg.eval_n,
+                              seed=cfg.eval_seed, device=dev)
+                    g = evaluate(eval_policy, eval_envs, greedy=True, **kw)
+                    s = evaluate(eval_policy, eval_envs, greedy=False, **kw)
+                    last_eval = {"step": step + 1, "dreams": used(), "greedy": g[0], "sampled": s[0],
+                                 "greedy_opt": g[2], "sampled_opt": s[2], "greedy_return": g[3],
+                                 "sampled_return": s[3], "eval_n": cfg.eval_n}
+                    log(f"PMPO-EVAL {out.name} step {step + 1} dreams {used()} "
+                        f"greedy SR {g[0]:.4f} opt {g[2]:.4f} | sampled SR {s[0]:.4f} opt {s[2]:.4f} "
+                        f"| return {g[3]:.2f} / {s[3]:.2f} | n={cfg.eval_n} | "
+                        f"{(time.time() - t0) / 60:.1f} min", flush=True)
+                    for k, x in (("greedy_sr", g[0]), ("greedy_opt", g[2]), ("greedy_return", g[3]),
+                                 ("sampled_sr", s[0]), ("sampled_opt", s[2]), ("sampled_return", s[3])):
+                        writer.add_scalar(f"eval/{k}", x, step + 1)
+                    writer.flush()
+                    agent.save(out / "checkpoints" / "latest.pt", last_eval)
+                    if select_key(last_eval) > select_key(best_eval):
+                        best = g[0]
+                        best_eval = last_eval
+                        agent.save(out / "checkpoints" / "best.pt", last_eval)
+                else:
+                    last_eval = {"step": step + 1, "dreams": used(), "eval_n": 0}
+                    agent.save(out / "checkpoints" / "latest.pt", last_eval)
+
+        if world_size > 1:
+            dist.barrier()
+        if is_main:
+            wall = time.time() - t0
+            json.dump({"steps": cfg.steps, "wall_s": round(wall, 1), "dreams": used(),
+                       "best_greedy_sr": best, "best": best_eval, "final": last_eval},
+                      open(out / "final.json", "w"), indent=1)
+            log(f"PMPO-DONE {out.name} best greedy SR {best:.4f} | {wall / 60:.2f} min", flush=True)
+            mf.close()
+            writer.close()
+    finally:
+        cleanup_dist()
 
 
 if __name__ == "__main__":

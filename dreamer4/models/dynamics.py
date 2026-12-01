@@ -423,19 +423,14 @@ class DynamicsModel(nn.Module):
         if proprio_noisy is not None:
             parts.append(self.proprio_proj(proprio_noisy).unsqueeze(2))   # (B,T,1,D)
         parts.append(reg)
-        if self.n_agent > 0:
-            if agent_tokens is None:
-                agent_tokens = torch.zeros(
-                    B, T, self.n_agent, self.d_model,
-                    device=z_noisy.device, dtype=z_noisy.dtype,
-                )
+        if self.n_agent > 0 and agent_tokens is not None:
             parts.append(agent_tokens)
         return torch.cat(parts, dim=2)  # (B, T, S, D)
 
     def _read_heads(self, x: torch.Tensor):
         spatial_out = x[:, :, self.spatial_slice, :]
         z1_hat = self.flow_head(spatial_out)
-        agent_out = x[:, :, self.agent_slice, :] if self.n_agent > 0 else None
+        agent_out = x[:, :, self.agent_slice, :] if (self.n_agent > 0 and x.shape[2] == self.layout.total_tokens()) else None
         if self.d_proprio is None:
             return z1_hat, agent_out
         proprio_hat = self.proprio_head(x[:, :, self.proprio_slice, :][:, :, 0])
@@ -477,6 +472,10 @@ class DynamicsModel(nn.Module):
             agent_out:     agent-token outputs for the processed timesteps,
                            or None if n_agent == 0.
         """
+        if self.n_agent > 0 and agent_tokens is None and cache is not None:
+            B_f, T_f = z_noisy.shape[:2]
+            agent_tokens = torch.zeros(B_f, T_f, self.n_agent, self.d_model,
+                                       device=z_noisy.device, dtype=z_noisy.dtype)
         tokens = self._build_tokens(actions, step_idx, signal_idx, z_noisy, agent_tokens,
                                     proprio_noisy=proprio_noisy)
         x = self.transformer(tokens, cache=cache, commit=commit)
