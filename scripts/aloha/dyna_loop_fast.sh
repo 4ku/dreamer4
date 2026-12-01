@@ -63,6 +63,7 @@ DYN_W=${DYN_W:-10}                  # video-prediction loss weight
 FWD_W=${FWD_W:-0}                   # auxiliary forward-model loss weight
 DISTILL=${DISTILL:-1}               # 1: distill pre-refresh policy distribution
 BC_ANCHOR=${BC_ANCHOR:-0.5}         # >0: expert anchor cloning weight on base demos
+BC_ANCHOR_ONLINE=${BC_ANCHOR_ONLINE:-0} # 1: mix 50% base demos + 50% own online successes
 BC_LOSS_W=${BC_LOSS_W:-1.0}
 ONLINE_FRAC=${ONLINE_FRAC:-1.0}     # video windows from online dirs
 DYN_RECENT_PARTS=${DYN_RECENT_PARTS:-2}
@@ -243,7 +244,7 @@ print('%d\t%d\t%.4f\t%.3f' % (i, prev + len(e), sum(x['success'] for x in e)/len
         --steps "$K" --batch "$RBATCH" --dyn_batch "$DYN_BATCH" \
         --lr "$RLR" --dyn_lr "$RDLR" --dyn_warmup "$WARM" --dyn_weight "$DYN_W" \
         --fwd_weight "$FWD_W" --bc_loss_weight "$BC_LOSS_W" \
-        --distill "$DISTILL" --bc_last_part 1 --bc_anchor "$BC_ANCHOR" \
+        --distill "$DISTILL" --bc_last_part 1 --bc_anchor "$BC_ANCHOR" --bc_anchor_online "$BC_ANCHOR_ONLINE" \
         --dyn_online_frac "$ONLINE_FRAC" --dyn_recent_parts "$DYN_RECENT_PARTS" \
         --dyn_recent_frac "$DYN_RECENT_FRAC" --dyn_fail_weight "$FAIL_W" \
         --sched_K "$SCHED_K" --reward_offset "$REWARD_OFFSET" \
@@ -255,7 +256,7 @@ print('%d\t%d\t%.4f\t%.3f' % (i, prev + len(e), sum(x['success'] for x in e)/len
         --steps "$K" --batch "$RBATCH" --dyn_batch "$DYN_BATCH" \
         --lr "$RLR" --dyn_lr "$RDLR" --dyn_warmup "$WARM" --dyn_weight "$DYN_W" \
         --fwd_weight "$FWD_W" --bc_loss_weight "$BC_LOSS_W" \
-        --distill "$DISTILL" --bc_last_part 1 --bc_anchor "$BC_ANCHOR" \
+        --distill "$DISTILL" --bc_last_part 1 --bc_anchor "$BC_ANCHOR" --bc_anchor_online "$BC_ANCHOR_ONLINE" \
         --dyn_online_frac "$ONLINE_FRAC" --dyn_recent_parts "$DYN_RECENT_PARTS" \
         --dyn_recent_frac "$DYN_RECENT_FRAC" --dyn_fail_weight "$FAIL_W" \
         --sched_K "$SCHED_K" --reward_offset "$REWARD_OFFSET" \

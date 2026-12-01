@@ -387,6 +387,9 @@ def parse_args():
                          "data dirs (the expert's recorded actions), next to the distillation of the current policy. "
                          "It holds the policy near the expert where the dreams give RL no signal (HandOver: which "
                          "grasps hold). NOT in the paper (whose phase 2 clones and whose phase 3 keeps a BC prior)")
+    ap.add_argument("--bc_anchor_online", type=int, default=0,
+                    help="with --bc_anchor > 0: 1 = mix 50% base demos + 50% own online successful episodes "
+                         "(self-imitation of working real rollouts alongside the expert grasp anchor)")
     ap.add_argument("--bc_frac", type=float, default=1.0,
                     help="fraction of the dataset's demonstrations to clone")
     ap.add_argument("--bc_seed", type=int, default=0)
@@ -695,24 +698,38 @@ def train(cfg, world, out, writer, episodes, demos, n_train, dev, rng, init=None
                              w0 * (1.0 - cfg.dyn_recent_frac) / w0[~recent].sum())
             log(f"video prediction: {cfg.dyn_recent_frac:.0%} of the windows from the {int(recent.sum())} "
                 f"episodes of the newest {cfg.dyn_recent_parts} data dirs", flush=True)
-    anchor_ids, anchor_b = [], max(1, cfg.batch // 4)
+    anchor_ids, anchor_p, anchor_b = [], None, max(1, cfg.batch // 4)
     if cfg.bc_anchor > 0:
         n_base = sum(len(p) for p in parts[:cfg.base_parts])
-        anchor_ids = [i for i in range(min(n_base, n_train)) if episodes[i]["bc_weight"] > 0]
-        if not anchor_ids:
-            raise ValueError("--bc_anchor: the --base_parts data dirs hold no demonstration")
-        log(f"cloning anchor: {len(anchor_ids)} demonstrations of the first {cfg.base_parts} data dirs, "
-            f"{anchor_b} clips per step, weight {cfg.bc_anchor:g}", flush=True)
+        base_demos = [i for i in range(min(n_base, n_train)) if episodes[i]["bc_weight"] > 0]
+        if cfg.bc_anchor_online:
+            online_succ = [i for i in range(n_base, n_train)
+                           if episodes[i].get("meta", {}).get("success", False)]
+            anchor_ids = base_demos + online_succ
+            if not anchor_ids:
+                raise ValueError("--bc_anchor_online: no base demos or online successes found")
+            if base_demos and online_succ:
+                anchor_p = np.array([0.5 / len(base_demos)] * len(base_demos)
+                                    + [0.5 / len(online_succ)] * len(online_succ), dtype=np.float64)
+                anchor_p /= anchor_p.sum()
+            log(f"cloning anchor (50/50 online+base): {len(base_demos)} base demos + {len(online_succ)} online successes, "
+                f"{anchor_b} clips per step, weight {cfg.bc_anchor:g}", flush=True)
+        else:
+            anchor_ids = base_demos
+            if not anchor_ids:
+                raise ValueError("--bc_anchor: the --base_parts data dirs hold no demonstration")
+            log(f"cloning anchor: {len(anchor_ids)} demonstrations of the first {cfg.base_parts} data dirs, "
+                f"{anchor_b} clips per step, weight {cfg.bc_anchor:g}", flush=True)
 
     store = None
-    demos_t = demo_pt = train_t = val_t = anchor_t = None
+    demos_t = demo_pt = train_t = val_t = anchor_t = anchor_pt = None
     if cfg.gpu_sampler and dev.type == "cuda":
         store = FastEpisodeStore(episodes, n_train, dev, drop_source_z=True)
         demos_t, demo_pt = store.prepare_ids(demos, demo_p)
         train_t, _ = store.prepare_ids(train_ids)
         val_t, _ = store.prepare_ids(val_ids)
         if anchor_ids:
-            anchor_t, _ = store.prepare_ids(anchor_ids)
+            anchor_t, anchor_pt = store.prepare_ids(anchor_ids, anchor_p)
         torch.cuda.empty_cache()
         log(f"GPU FastEpisodeStore ready ({len(store.z)} frames, {store.z.nbytes / 2**30:.2f} GiB)", flush=True)
 
@@ -732,11 +749,11 @@ def train(cfg, world, out, writer, episodes, demos, n_train, dev, rng, init=None
         if store is not None:
             rel = store.sample_clips(demos_t, half_rank, T, p_t=demo_pt)
             uni = store.sample_clips(train_t, B_rank - half_rank, T)
-            a_clip = store.sample_clips(anchor_t, anchor_b_rank, T) if anchor_ids else None
+            a_clip = store.sample_clips(anchor_t, anchor_b_rank, T, p_t=anchor_pt) if anchor_ids else None
         else:
             rel = sample_clips(episodes, demos, half_rank, T, rng, dev, p=demo_p)
             uni = sample_clips(episodes, train_ids, B_rank - half_rank, T, rng, dev)
-            a_clip = sample_clips(episodes, anchor_ids, anchor_b_rank, T, rng, dev) if anchor_ids else None
+            a_clip = sample_clips(episodes, anchor_ids, anchor_b_rank, T, rng, dev, p=anchor_p) if anchor_ids else None
         clip = {k: torch.cat([rel[k], uni[k]], 0) for k in rel}
         do_log = (s % cfg.log_every == 0)
         sync_raw = do_log and is_main
