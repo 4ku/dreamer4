@@ -48,6 +48,7 @@ M=${M:-128}                         # real episodes collected per iteration
 COLLECT_T=${COLLECT_T:-1.3}         # sampling temperature during collection
 SEED=${SEED:-4000000}               # collection seed base
 EVAL_N=${EVAL_N:-128}               # greedy held-out episodes per iteration
+EVAL_WM=${EVAL_WM:-1}               # 1: also evaluate post-refresh wm_i on held-out seeds
 EVAL_SEED=${EVAL_SEED:-900000}      # held-out evaluation seed
 TARGET_SR=${TARGET_SR:-0.90}        # stop when >= TARGET_SR for TARGET_N consecutive iters
 TARGET_N=${TARGET_N:-2}
@@ -266,6 +267,42 @@ print('%d\t%d\t%.4f\t%.3f' % (i, prev + len(e), sum(x['success'] for x in e)/len
   fi
   refresh_s=$(( $(date +%s) - t0 ))
   CK=$R/wm_$i/checkpoints/latest.pt
+
+  # ---- Stage 4b: Post-refresh greedy held-out eval (wm_i) ----
+  if [ "$EVAL_N" -gt 0 ] && [ "$EVAL_WM" = 1 ] && ! cut -f1 "$R/heldout.tsv" | grep -qx "wm_$i"; then
+    t_ew=$(date +%s)
+    stamp "iter $i: post-refresh held-out greedy eval wm_$i ($EVAL_N eps on GPUs $GPUS)"
+    $PY "$HERE/eval_margin.py" --dyn "$WM" --data "$FIRST" \
+      --out "$R/wm_$i/heldout.json" --n "$EVAL_N" --envs 64 --seed "$EVAL_SEED" --gpus "$GPUS" \
+      "wm_$i=$CK" > "$R/wm_$i/heldout.log" 2>&1 || fail "heldout wm_$i"
+    $PY -c "
+import json, shutil, sys
+from pathlib import Path
+r = json.load(open(sys.argv[1]))['results']['wm_' + sys.argv[2]]
+print('wm_%s\t%.4f\t%.1f\t%.3f' % (sys.argv[2], r['success'], r['steps_success'], r['return']), end='')
+best_f = Path(sys.argv[3]) / 'best_heldout.json'
+cur_key = (r['success'], r['return'])
+best_key = (-1.0, -1e9)
+if best_f.exists():
+    b = json.load(open(best_f))
+    best_key = (b['success'], b['return'])
+if cur_key > best_key:
+    shutil.copy2(sys.argv[4], Path(sys.argv[3]) / 'best_heldout.pt')
+    json.dump({'iter': 'wm_' + sys.argv[2], **r}, open(best_f, 'w'), indent=1)
+" "$R/wm_$i/heldout.json" "$i" "$R" "$CK" >> "$R/heldout.tsv" \
+      && printf "\t%s\n" "$(date -u +%H:%M)" >> "$R/heldout.tsv"
+    eval_s=$(( eval_s + $(date +%s) - t_ew ))
+    stamp "iter $i: held-out wm_$i $(tail -n 1 "$R/heldout.tsv" | cut -f2-4)"
+    if [ -n "$TARGET_SR" ]; then
+      wm_hits=$(grep '^wm_' "$R/heldout.tsv" | tail -n "$TARGET_N" | awk -F'\t' -v t="$TARGET_SR" '$2 >= t {k++} END {print k + 0}')
+      if [ "$wm_hits" -ge "$TARGET_N" ]; then
+        tot_min=$(awk -v s=$(( $(date +%s) - t_iter )) 'BEGIN{printf "%.1f", s/60}')
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n" "$i" "$pmpo_s" "$eval_s" "$collect_s" "$refresh_s" "$tot_min" "$(date -u +%H:%M)" >> "$R/timing.tsv"
+        stamp "TARGET REACHED (wm): held-out SR >= $TARGET_SR in $TARGET_N consecutive refreshes!"
+        break
+      fi
+    fi
+  fi
 
   # Prune checkpoints older than KEEP_LAST_CKPTS (best_heldout.pt is always preserved)
   prune_idx=$((i - KEEP_LAST_CKPTS))
