@@ -41,6 +41,9 @@ START_MAX_T=${START_MAX_T:-0}       # >0 caps dream start frame index to [0, STA
 START_FAIL_W=${START_FAIL_W:-1.0}   # >1 oversamples failed episodes as dream starts
 DREAM_EPOCHS=${DREAM_EPOCHS:-1}
 CRITIC_WARMUP=${CRITIC_WARMUP:-0}
+REAL_DATA_LAST=${REAL_DATA_LAST:-0}
+REAL_EVERY=${REAL_EVERY:-5}
+REAL_DATA_MODE=${REAL_DATA_MODE:-both}
 FP8_ROLLOUT=${FP8_ROLLOUT:-0}
 PMPO_ONLINE=${PMPO_ONLINE:-1}       # 1: dream starts only from online dirs once any exist
 
@@ -139,7 +142,12 @@ while :; do
     if [ "$PMPO_ONLINE" = 1 ] && [ "$(echo "$PARTS" | tr ',' '\n' | wc -l)" -gt "$NBASE" ]; then
       PDATA=$(echo "$PARTS" | cut -d, -f$((NBASE + 1))-) PBASE=0
     fi
-    stamp "iter $i: PMPO ($NGPUS GPUs) U=$U B=$PBATCH H=$HORIZON K=$KD beta=$BETA from $CK"
+    LAST_PART=""
+    NPARTS=$(echo "$PARTS" | awk -F, '{print NF}')
+    if [ "$REAL_DATA_LAST" -gt 0 ] && [ "$NPARTS" -gt "$NBASE" ]; then
+      LAST_PART=$(echo "$PARTS" | awk -F, '{print $NF}')
+    fi
+    stamp "iter $i: PMPO ($NGPUS GPUs) U=$U B=$PBATCH H=$HORIZON K=$KD beta=$BETA from $CK${LAST_PART:+ real_data=$LAST_PART($REAL_DATA_MODE)}"
     if [ "$NGPUS" -gt 1 ]; then
       CUDA_VISIBLE_DEVICES=$GPUS $TORCHRUN --nproc_per_node="$NGPUS" --master_port="$MASTER_PORT" \
         -m dreamer4.train.train_pmpo \
@@ -152,6 +160,8 @@ while :; do
         --start_recent_parts "$START_RECENT_PARTS" --start_recent_frac "$START_RECENT_FRAC" \
         --start_max_t "$START_MAX_T" --start_fail_weight "$START_FAIL_W" \
         --dream_epochs "$DREAM_EPOCHS" --fp8_rollout "$FP8_ROLLOUT" --critic_warmup "$CRITIC_WARMUP" \
+        --real_every "$REAL_EVERY" --real_data_mode "$REAL_DATA_MODE" --reward_offset "$REWARD_OFFSET" \
+        ${LAST_PART:+--real_data "$LAST_PART"} \
         ${PRIOR:+--prior_from "$PRIOR"} \
         > "$R/rl_$i.log" 2>&1 || fail "PMPO $i (see $R/rl_$i.log)"
     else
@@ -165,6 +175,8 @@ while :; do
         --start_recent_parts "$START_RECENT_PARTS" --start_recent_frac "$START_RECENT_FRAC" \
         --start_max_t "$START_MAX_T" --start_fail_weight "$START_FAIL_W" \
         --dream_epochs "$DREAM_EPOCHS" --fp8_rollout "$FP8_ROLLOUT" --critic_warmup "$CRITIC_WARMUP" \
+        --real_every "$REAL_EVERY" --real_data_mode "$REAL_DATA_MODE" --reward_offset "$REWARD_OFFSET" \
+        ${LAST_PART:+--real_data "$LAST_PART"} \
         ${PRIOR:+--prior_from "$PRIOR"} \
         > "$R/rl_$i.log" 2>&1 || fail "PMPO $i (see $R/rl_$i.log)"
     fi

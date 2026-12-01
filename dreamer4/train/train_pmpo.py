@@ -411,32 +411,56 @@ class Imagination:
         return roll
 
     @torch.no_grad()
-    def recorded_rollout(self, episodes):
+    def recorded_rollout(self, episodes, *, reward_offset: float = 0.0):
         """RECORDED episodes of a recent policy as a PMPO batch: h_t from the frozen transformer reading the
         recorded frames as the policy read them while playing, the recorded actions as codes, the real
-        rewards. The newest collection of an online loop is (nearly) on-policy, and its failures carry
-        their true, low return -- the signal the dreams of a failure miss. Same keys as :meth:`rollout`."""
+        rewards (handling variable-length v2 episodes and exact terminal masks). Same keys as :meth:`rollout`."""
         heads, dev = self.heads, self.device
         policy = self.eval_policy()
-        B, steps = len(episodes), min(e["z"].shape[0] for e in episodes) - 1
+        B = len(episodes)
+        lens = [int(e["z"].shape[0]) - 1 for e in episodes]
+        steps = max(lens)
+        da = episodes[0]["actions"].shape[-1]
         H = torch.zeros(B, steps + 1, self.d_in, device=dev)
-        vec = torch.as_tensor(np.stack([e["actions"][:steps] for e in episodes]), dtype=torch.float32, device=dev)
+        vec_np = np.zeros((B, steps, da), dtype=np.float32)
+        rew_np = np.zeros((B, steps), dtype=np.float32)
+        cont = torch.ones(B, steps + 1, device=dev)
+        alive = torch.ones(B, steps + 1, device=dev)
+        ended = np.zeros(B, dtype=bool)
+        for b, (e, L) in enumerate(zip(episodes, lens)):
+            vec_np[b, :L] = e["actions"][:L]
+            r_raw = np.asarray(e["rewards"][:L], dtype=np.float32)
+            r_adj = r_raw + float(reward_offset)
+            rew_np[b, :L] = r_adj
+            # Detect exact terminal transition via world.continues_from_reward (matching train_heads)
+            c_arr = np.asarray(self.world.continues_from_reward(r_adj[None, :])[0], dtype=np.float32)
+            term_idx = np.flatnonzero(c_arr <= 0.5)
+            if len(term_idx) > 0:
+                t_end = int(term_idx[0]) + 1
+                cont[b, t_end:] = 0.0
+                alive[b, t_end + 1:] = 0.0
+                rew_np[b, t_end:] = 0.0
+                ended[b] = True
+            elif L < steps:
+                # Truncated/shorter non-terminal episode: pad out after L
+                alive[b, L + 1:] = 0.0
+        vec = torch.as_tensor(vec_np, dtype=torch.float32, device=dev)
         actions = heads.policy.encode(vec)
-        rewards = torch.as_tensor(np.stack([e["rewards"][:steps] for e in episodes]), dtype=torch.float32,
-                                  device=dev)
+        rewards = torch.as_tensor(rew_np, dtype=torch.float32, device=dev)
         policy.reset_rows(None)
         prev = None
         for t in range(steps + 1):
-            z = torch.stack([e["z"][t] for e in episodes]).float().to(dev)
-            pr = torch.as_tensor(np.stack([e["proprio"][t] for e in episodes]), dtype=torch.float32, device=dev)
+            z = torch.stack([e["z"][min(t, L)] for e, L in zip(episodes, lens)]).float().to(dev)
+            pr = torch.as_tensor(np.stack([e["proprio"][min(t, L)] for e, L in zip(episodes, lens)]),
+                                 dtype=torch.float32, device=dev)
             policy.observe(z, pr, prev)
             H[:, t] = policy.h().float()
             if t < steps:
                 prev = actions[:, t]
-        ones = torch.ones(B, steps + 1, device=dev)
-        return {"H": H, "actions": actions, "rewards": rewards, "continues": ones, "alive": ones.clone(),
-                "terminated": torch.zeros(B, dtype=torch.bool, device=dev),
-                "success": float(np.mean([e.get("meta", {}).get("success", False) for e in episodes]))}
+        return {"H": H, "actions": actions, "rewards": rewards, "continues": cont, "alive": alive,
+                "terminated": torch.as_tensor(ended, dtype=torch.bool, device=dev),
+                "success": float(np.mean([e.get("meta", {}).get("success", False) for e in episodes])),
+                "is_recorded": True}
 
     def score(self, roll):
         """Policy logits, the value distribution and its decoded mean -- all with gradients."""
@@ -579,6 +603,13 @@ def parse_args():
     ap.add_argument("--critic_warmup", type=int, default=0,
                     help="> 0: train ONLY the value head for the first N updates before updating the policy "
                          "(prevents noisy step-0 advantages from knocking a strong policy off precision grasps)")
+    ap.add_argument("--real_data_mode", choices=("both", "critic"), default="both",
+                    help="with --real_data: 'both' = update critic + PMPO policy on recorded real episodes; "
+                         "'critic' = update only the value head on recorded real episodes")
+    ap.add_argument("--real_data_max_eps", type=int, default=128,
+                    help="cap number of newest episodes loaded for --real_data")
+    ap.add_argument("--reward_offset", type=float, default=0.0,
+                    help="additive per-step reward offset applied to --real_data (match train_heads)")
     return ap.parse_args()
 
 
@@ -683,9 +714,23 @@ def main():
         recorded = None
         if cfg.real_data:
             rds = open_video_dataset(cfg.real_data, proprio=world.proprio_mode, actions=True)
+            n_rds = len(rds)
+            lo = max(0, n_rds - int(cfg.real_data_max_eps)) if cfg.real_data_max_eps > 0 else 0
+            r_idx = list(range(lo, n_rds))
+            if world_size > 1:
+                if is_main:
+                    r_eps_all = encode_episodes(world.tok, rds, r_idx)
+                dist.barrier()
+                if not is_main:
+                    r_eps_all = encode_episodes(world.tok, rds, r_idx)
+                dist.barrier()
+                r_eps = r_eps_all[rank::world_size] if len(r_eps_all) >= world_size else r_eps_all
+            else:
+                r_eps = encode_episodes(world.tok, rds, r_idx)
             with torch.autocast("cuda", torch.bfloat16, enabled=bool(cfg.amp)):
-                recorded = agent.recorded_rollout(encode_episodes(world.tok, rds, range(len(rds))))
-            log(f"recorded batch: {len(rds)} episodes of {cfg.real_data} (success {recorded['success']:.2f}), "
+                recorded = agent.recorded_rollout(r_eps, reward_offset=cfg.reward_offset)
+            log(f"recorded batch: {len(r_idx)} eps ({len(r_eps)}/rank) of {cfg.real_data} "
+                f"(success {recorded['success']:.2f}, mode={cfg.real_data_mode}, offset={cfg.reward_offset:g}), "
                 f"every {cfg.real_every}th update", flush=True)
 
         eval_envs = []
@@ -764,7 +809,8 @@ def main():
                 coeff, pinfo = pmpo_coeffs(adv[keep], alpha=cfg.alpha, drop_frac=drop)
                 lp = pol.log_prob(lg[:, :Hr], roll["actions"])[keep]
                 kl = pol.kl(lg[:, :Hr], plg)[keep]
-                if in_critic_warmup:
+                critic_only_step = in_critic_warmup or (roll.get("is_recorded", False) and cfg.real_data_mode == "critic")
+                if critic_only_step:
                     loss = cfg.value_weight * value_loss
                 else:
                     loss = cfg.value_weight * value_loss + (coeff * lp).sum() + cfg.beta * kl.mean()
