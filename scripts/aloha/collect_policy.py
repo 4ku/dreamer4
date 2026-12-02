@@ -32,6 +32,7 @@ def parse_args():
     ap.add_argument("--envs", type=int, default=64)
     ap.add_argument("--seed", type=int, default=500000)
     ap.add_argument("--greedy", action="store_true", help="argmax actions (default: sample the policy)")
+    ap.add_argument("--collect_sigma", type=float, default=-1.0, help=">=0: continuous E[a] + N(0, sigma) exploration instead of discrete bin sampling")
     ap.add_argument("--temperature", type=float, default=1.0,
                     help="sampling temperature (> 1: more varied episodes for the world model)")
     ap.add_argument("--gpus", default="", help="comma-separated GPU ids for parallel collection, e.g. 0,1")
@@ -62,7 +63,7 @@ def run_multi_gpu(cfg, gpus):
             "--out", str(sh_dir), "--n", str(cnt),
             "--envs", str(min(cfg.envs, cnt)),
             "--seed", str(cfg.seed + int(off)),
-            "--temperature", str(cfg.temperature),
+            "--temperature", str(cfg.temperature), "--collect_sigma", str(cfg.collect_sigma),
             "--write_cache", "0",
             "--_save_z_shard", str(z_path) if cfg.write_cache else "",
         ]
@@ -208,9 +209,18 @@ def run_single(cfg):
                 pr = torch.as_tensor(np.stack([world.proprio_from_info(i) for i in infos]), dtype=torch.float32,
                                      device=dev)
                 with torch.autocast("cuda", torch.bfloat16):
-                    a = policy.act(z, pr, greedy=cfg.greedy, temperature=cfg.temperature, prev_action=prev)
+                    if cfg.collect_sigma >= 0.0:
+                        policy.observe(z, pr, prev)
+                        logits = policy.heads.policy.at(policy.h(), 0)
+                        vec = policy.heads.policy.expected_action_vector(logits)
+                        if cfg.collect_sigma > 0.0:
+                            vec = (vec + cfg.collect_sigma * torch.randn_like(vec)).clamp(-1.0, 1.0)
+                        a = policy.heads.policy.encode(vec)
+                        env_a = vec.cpu().numpy().astype(np.float32)
+                    else:
+                        a = policy.act(z, pr, greedy=cfg.greedy, temperature=cfg.temperature, prev_action=prev)
+                        env_a = np.asarray(policy.env_action(a), np.float32)
                 prev = a
-                env_a = np.asarray(policy.env_action(a), np.float32)
                 frames, r, term, infos = env.step(env_a)
                 action[done:done + m, t] = env_a[:m]
                 reward[done:done + m, t] = np.asarray(r)[:m]

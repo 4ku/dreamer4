@@ -53,6 +53,7 @@ PMPO_ONLINE=${PMPO_ONLINE:-1}       # 1: dream starts only from online dirs once
 # Collection & held-out eval
 M=${M:-128}                         # real episodes collected per iteration
 COLLECT_T=${COLLECT_T:-1.3}         # sampling temperature during collection
+COLLECT_SIGMA=${COLLECT_SIGMA:--1.0} # >=0: continuous E[a]+N(0,sigma) exploration during collection
 SEED=${SEED:-4000000}               # collection seed base
 EVAL_N=${EVAL_N:-128}               # greedy held-out episodes per iteration
 EVAL_RL=${EVAL_RL:-1}               # 1: evaluate post-PMPO rl_i on held-out seeds
@@ -252,7 +253,7 @@ if cur_key > best_key:
     stamp "iter $i: collect $M real eps (T=$COLLECT_T, GPUs $GPUS, direct latent cache)"
     $PY "$HERE/collect_policy.py" --ckpt "$CK" --dyn "$WM" --base "$FIRST" \
       --out "$OUT" --n "$M" --envs 64 --seed $((SEED + 1000 * i)) \
-      --temperature "$COLLECT_T" --gpus "$GPUS" --write_cache 1 \
+      --temperature "$COLLECT_T" --collect_sigma "$COLLECT_SIGMA" --gpus "$GPUS" --write_cache 1 \
       > "$R/collect_$i.log" 2>&1 || fail "collect $i (see $R/collect_$i.log)"
     [ -f "$OUT/manifest.json" ] || fail "collect $i missing manifest"
   fi
