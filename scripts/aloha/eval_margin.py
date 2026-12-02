@@ -28,6 +28,7 @@ def parse_args():
     ap.add_argument("--envs", type=int, default=64)
     ap.add_argument("--seed", type=int, default=900000)
     ap.add_argument("--sampled", action="store_true")
+    ap.add_argument("--decode", choices=["argmax", "expect"], default="argmax", help="continuous action decoding: argmax or expect (E[a]=sum p*v)")
     ap.add_argument("--data", default="",
                     help="dataset whose env spec to play (a reward-v2 re-labelling ends episodes at success)")
     ap.add_argument("--gpus", default="", help="comma-separated GPU ids for parallel eval, e.g. 0,1")
@@ -67,7 +68,7 @@ def run_multi_gpu(cfg, gpus):
                 sys.executable, str(Path(__file__).resolve()),
                 "--dyn", cfg.dyn, "--out", str(op), "--n", str(cnt),
                 "--envs", str(min(cfg.envs, cnt)), "--seed", str(cfg.seed + int(off)),
-                "--_save_raw", str(rp),
+                "--decode", cfg.decode, "--_save_raw", str(rp),
             ]
             if cfg.sampled:
                 cmd.append("--sampled")
@@ -132,9 +133,16 @@ def run_single(cfg):
                     pr = torch.as_tensor(np.stack([world.proprio_from_info(i) for i in infos]), dtype=torch.float32,
                                          device=dev)
                     with torch.autocast("cuda", torch.bfloat16):
-                        a = policy.act(z, pr, greedy=not cfg.sampled, prev_action=prev)
+                        if cfg.decode == "expect" and not cfg.sampled:
+                            policy.observe(z, pr, prev)
+                            logits = policy.heads.policy.at(policy.h(), 0)
+                            a = policy.heads.policy.sample(logits, greedy=True)
+                            env_a = policy.heads.policy.expected_action_vector(logits).cpu().numpy()
+                        else:
+                            a = policy.act(z, pr, greedy=not cfg.sampled, prev_action=prev)
+                            env_a = policy.env_action(a)
                     prev = a
-                    frames, r, term, infos = env.step(policy.env_action(a))
+                    frames, r, term, infos = env.step(env_a)
                     r = np.asarray(r, np.float64)
                     ret += np.where(alive, r, 0.0)
                     ln += alive

@@ -57,6 +57,7 @@ SEED=${SEED:-4000000}               # collection seed base
 EVAL_N=${EVAL_N:-128}               # greedy held-out episodes per iteration
 EVAL_RL=${EVAL_RL:-1}               # 1: evaluate post-PMPO rl_i on held-out seeds
 EVAL_WM=${EVAL_WM:-1}               # 1: also evaluate post-refresh wm_i on held-out seeds
+EVAL_DECODE=${EVAL_DECODE:-argmax}  # argmax | expect (continuous E[a]=sum p*v)
 EVAL_SEED=${EVAL_SEED:-900000}      # held-out evaluation seed
 TARGET_SR=${TARGET_SR:-0.90}        # stop when >= TARGET_SR for TARGET_N consecutive iters
 TARGET_N=${TARGET_N:-2}
@@ -212,7 +213,7 @@ while :; do
   if [ "$EVAL_N" -gt 0 ] && [ "$EVAL_RL" = 1 ] && ! cut -f1 "$R/heldout.tsv" | grep -qx "$i"; then
     stamp "iter $i: held-out greedy eval ($EVAL_N eps on GPUs $GPUS)"
     $PY "$HERE/eval_margin.py" --dyn "$WM" --data "$FIRST" \
-      --out "$R/rl_$i/heldout.json" --n "$EVAL_N" --envs 64 --seed "$EVAL_SEED" --gpus "$GPUS" \
+      --out "$R/rl_$i/heldout.json" --n "$EVAL_N" --envs 64 --seed "$EVAL_SEED" --gpus "$GPUS" --decode "$EVAL_DECODE" \
       "rl_$i=$CK" > "$R/rl_$i/heldout.log" 2>&1 || fail "heldout $i"
     $PY -c "
 import json, shutil, sys
@@ -334,7 +335,7 @@ torch.save(c1, cur_p)
     t_ew=$(date +%s)
     stamp "iter $i: post-refresh held-out greedy eval wm_$i ($EVAL_N eps on GPUs $GPUS)"
     $PY "$HERE/eval_margin.py" --dyn "$WM" --data "$FIRST" \
-      --out "$R/wm_$i/heldout.json" --n "$EVAL_N" --envs 64 --seed "$EVAL_SEED" --gpus "$GPUS" \
+      --out "$R/wm_$i/heldout.json" --n "$EVAL_N" --envs 64 --seed "$EVAL_SEED" --gpus "$GPUS" --decode "$EVAL_DECODE" \
       "wm_$i=$CK" > "$R/wm_$i/heldout.log" 2>&1 || fail "heldout wm_$i"
     $PY -c "
 import json, shutil, sys
