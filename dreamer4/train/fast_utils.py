@@ -210,14 +210,28 @@ class FastEpisodeStore:
             "a_vec": a_vec, "d_prop": d_prop,
         }
 
-    def sample_clips(self, ids_t: torch.Tensor, B: int, T: int, p_t: Optional[torch.Tensor] = None) -> Dict[str, torch.Tensor]:
+    def sample_clips(self, ids_t: torch.Tensor, B: int, T: int, p_t: Optional[torch.Tensor] = None,
+                     max_t: int = 0, early_frac: float = 0.0) -> Dict[str, torch.Tensor]:
         if p_t is not None:
             sel = torch.multinomial(p_t, B, replacement=True)
             idx = ids_t[sel]
         else:
             idx = ids_t[torch.randint(0, len(ids_t), (B,), device=self.device)]
         nf = self.ep_len[idx]
-        ends = (torch.rand(B, device=self.device) * nf.float()).long().clamp(max=nf - 1)
+        if max_t > 0 and early_frac > 0.0:
+            hi_e = nf.clamp(max=int(max_t) + 1)
+            ends_e = (torch.rand(B, device=self.device) * hi_e.float()).long().clamp(max=nf - 1)
+            if early_frac >= 1.0:
+                ends = ends_e
+            else:
+                ends_u = (torch.rand(B, device=self.device) * nf.float()).long().clamp(max=nf - 1)
+                use_e = torch.rand(B, device=self.device) < float(early_frac)
+                ends = torch.where(use_e, ends_e, ends_u)
+        elif max_t > 0:
+            hi = nf.clamp(max=int(max_t) + 1)
+            ends = (torch.rand(B, device=self.device) * hi.float()).long().clamp(max=nf - 1)
+        else:
+            ends = (torch.rand(B, device=self.device) * nf.float()).long().clamp(max=nf - 1)
         return self.sample_clips_from_idx_ends(idx, ends, T)
 
     def prepare_windows(self, T: int, skip_terminal: bool, weights: Optional[np.ndarray]) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:

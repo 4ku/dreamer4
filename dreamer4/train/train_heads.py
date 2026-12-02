@@ -395,6 +395,13 @@ def parse_args():
     ap.add_argument("--bc_anchor_online_frac", type=float, default=0.5,
                     help="with --bc_anchor_online 1: share of anchor clips from online successes; < 0 = adaptive "
                          "min(0.75, n_online / (n_online + 250))")
+    ap.add_argument("--bc_anchor_batch", type=int, default=0,
+                    help="with --bc_anchor > 0: clips/step for cloning anchor (0 = batch // 4)")
+    ap.add_argument("--bc_anchor_early_frac", type=float, default=0.0,
+                    help="with --bc_anchor > 0: fraction of anchor clips drawn from early frames [0, bc_anchor_early_t] "
+                         "(concentrates imitation capacity on precision initial grasp/approach)")
+    ap.add_argument("--bc_anchor_early_t", type=int, default=45,
+                    help="end-frame cap for early anchor clips when --bc_anchor_early_frac > 0")
     ap.add_argument("--dyn_motion_bias", type=float, default=0.0,
                     help="> 0 (e.g. 0.8 or 1.0): probability of sampling video-prediction windows proportional "
                          "to proprio velocity + |reward| instead of uniformly (focuses WM on active contacts)")
@@ -706,7 +713,7 @@ def train(cfg, world, out, writer, episodes, demos, n_train, dev, rng, init=None
                              w0 * (1.0 - cfg.dyn_recent_frac) / w0[~recent].sum())
             log(f"video prediction: {cfg.dyn_recent_frac:.0%} of the windows from the {int(recent.sum())} "
                 f"episodes of the newest {cfg.dyn_recent_parts} data dirs", flush=True)
-    anchor_ids, anchor_p, anchor_b = [], None, max(1, cfg.batch // 4)
+    anchor_ids, anchor_p, anchor_b = [], None, (cfg.bc_anchor_batch if cfg.bc_anchor_batch > 0 else max(1, cfg.batch // 4))
     if cfg.bc_anchor > 0:
         n_base = sum(len(p) for p in parts[:cfg.base_parts])
         base_demos = [i for i in range(min(n_base, n_train)) if episodes[i]["bc_weight"] > 0]
@@ -770,7 +777,7 @@ def train(cfg, world, out, writer, episodes, demos, n_train, dev, rng, init=None
         if store is not None:
             rel = store.sample_clips(demos_t, half_rank, T, p_t=demo_pt)
             uni = store.sample_clips(train_t, B_rank - half_rank, T)
-            a_clip = store.sample_clips(anchor_t, anchor_b_rank, T, p_t=anchor_pt) if anchor_ids else None
+            a_clip = store.sample_clips(anchor_t, anchor_b_rank, T, p_t=anchor_pt, max_t=cfg.bc_anchor_early_t, early_frac=cfg.bc_anchor_early_frac) if anchor_ids else None
         else:
             rel = sample_clips(episodes, demos, half_rank, T, rng, dev, p=demo_p)
             uni = sample_clips(episodes, train_ids, B_rank - half_rank, T, rng, dev)

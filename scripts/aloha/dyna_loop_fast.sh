@@ -74,6 +74,10 @@ BC_ANCHOR=${BC_ANCHOR:-0.5}         # >0: expert anchor cloning weight on base d
 BC_ANCHOR_ONLINE=${BC_ANCHOR_ONLINE:-0} # 1: mix base demos + own online successes
 BC_ANCHOR_TEMP=${BC_ANCHOR_TEMP:-0.0}   # >0: exp(ret/T) weighting on online successes
 BC_ANCHOR_ONLINE_FRAC=${BC_ANCHOR_ONLINE_FRAC:-0.5} # <0 = adaptive up to 0.75
+BC_ANCHOR_BATCH=${BC_ANCHOR_BATCH:-0}   # 0 = RBATCH/4; e.g. 48 for low-variance self-imitation
+BC_ANCHOR_EARLY_FRAC=${BC_ANCHOR_EARLY_FRAC:-0.0} # >0: fraction of anchor clips from [0, BC_ANCHOR_EARLY_T]
+BC_ANCHOR_EARLY_T=${BC_ANCHOR_EARLY_T:-45}
+SWA_ALPHA=${SWA_ALPHA:-0.0}             # >0 (e.g. 0.25): Online SWA blend (1-a)*wm_i + a*prev_wm (0 extra eps)
 DYN_MOTION_BIAS=${DYN_MOTION_BIAS:-0.0} # >0: active-motion window sampling in FastEpisodeStore
 BC_LOSS_W=${BC_LOSS_W:-1.0}
 ONLINE_FRAC=${ONLINE_FRAC:-1.0}     # video windows from online dirs
@@ -279,6 +283,7 @@ print('%d\t%d\t%.4f\t%.3f' % (i, prev + len(e), sum(x['success'] for x in e)/len
         --fwd_weight "$FWD_W" --bc_loss_weight "$BC_LOSS_W" \
         --distill "$DISTILL" --bc_last_part 1 --bc_anchor "$BC_ANCHOR" --bc_anchor_online "$BC_ANCHOR_ONLINE" \
         --bc_anchor_temp "$BC_ANCHOR_TEMP" --bc_anchor_online_frac "$BC_ANCHOR_ONLINE_FRAC" \
+        --bc_anchor_batch "$BC_ANCHOR_BATCH" --bc_anchor_early_frac "$BC_ANCHOR_EARLY_FRAC" --bc_anchor_early_t "$BC_ANCHOR_EARLY_T" \
         --dyn_motion_bias "$DYN_MOTION_BIAS" \
         --dyn_online_frac "$ONLINE_FRAC" --dyn_recent_parts "$DYN_RECENT_PARTS" \
         --dyn_recent_frac "$DYN_RECENT_FRAC" --dyn_fail_weight "$FAIL_W" \
@@ -293,6 +298,7 @@ print('%d\t%d\t%.4f\t%.3f' % (i, prev + len(e), sum(x['success'] for x in e)/len
         --fwd_weight "$FWD_W" --bc_loss_weight "$BC_LOSS_W" \
         --distill "$DISTILL" --bc_last_part 1 --bc_anchor "$BC_ANCHOR" --bc_anchor_online "$BC_ANCHOR_ONLINE" \
         --bc_anchor_temp "$BC_ANCHOR_TEMP" --bc_anchor_online_frac "$BC_ANCHOR_ONLINE_FRAC" \
+        --bc_anchor_batch "$BC_ANCHOR_BATCH" --bc_anchor_early_frac "$BC_ANCHOR_EARLY_FRAC" --bc_anchor_early_t "$BC_ANCHOR_EARLY_T" \
         --dyn_motion_bias "$DYN_MOTION_BIAS" \
         --dyn_online_frac "$ONLINE_FRAC" --dyn_recent_parts "$DYN_RECENT_PARTS" \
         --dyn_recent_frac "$DYN_RECENT_FRAC" --dyn_fail_weight "$FAIL_W" \
@@ -302,6 +308,22 @@ print('%d\t%d\t%.4f\t%.3f' % (i, prev + len(e), sum(x['success'] for x in e)/len
     fi
   fi
   refresh_s=$(( $(date +%s) - t0 ))
+  PREV_WM="$R/wm_$((i - 1))/checkpoints/latest.pt"
+  if awk -v a="$SWA_ALPHA" 'BEGIN{exit !(a > 0 && a < 1)}' && [ -f "$PREV_WM" ] && [ ! -f "$R/wm_$i/checkpoints/latest_raw.pt" ]; then
+    stamp "iter $i: Online SWA blend (alpha=$SWA_ALPHA with wm_$((i - 1)))"
+    cp -f "$R/wm_$i/checkpoints/latest.pt" "$R/wm_$i/checkpoints/latest_raw.pt"
+    $PY -c "
+import torch, sys
+cur_p, prev_p, a = sys.argv[1], sys.argv[2], float(sys.argv[3])
+c1 = torch.load(cur_p, map_location='cpu', weights_only=False)
+c2 = torch.load(prev_p, map_location='cpu', weights_only=False)
+for sec in ('dyn', 'agent'):
+    for k, v in c1[sec].items():
+        if torch.is_floating_point(v) and k in c2[sec] and c2[sec][k].shape == v.shape:
+            c1[sec][k] = ((1.0 - a) * v.float() + a * c2[sec][k].float()).to(v.dtype)
+torch.save(c1, cur_p)
+" "$R/wm_$i/checkpoints/latest.pt" "$PREV_WM" "$SWA_ALPHA" || fail "SWA blend $i"
+  fi
   CK=$R/wm_$i/checkpoints/latest.pt
 
   # ---- Stage 4b: Post-refresh greedy held-out eval (wm_i) ----
