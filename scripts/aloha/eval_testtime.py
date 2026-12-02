@@ -61,6 +61,7 @@ def parse_args():
     ap.add_argument("--mpc_gamma", type=float, default=0.997)
     ap.add_argument("--mpc_term_prob", type=float, default=0.5)
     ap.add_argument("--mpc_compile", type=int, default=1)
+    ap.add_argument("--mpc_cont_sigma", type=float, default=0.0, help=">0: continuous E[a] candidate 0 + N(0,sigma) candidates 1..N-1")
     # Internal shard worker flag
     ap.add_argument("--_save_raw", default="", help=argparse.SUPPRESS)
     return ap.parse_args()
@@ -195,9 +196,11 @@ class DreamerMPC:
             h0, ks0, vs0 = self._fn_init(a_ctx, step_ctx, sig_ctx, z_in0, p_in0, ag_ctx)
 
         logits0 = heads.policy.at(h0.float(), 0)
-        a_greedy0 = heads.policy.sample(logits0, greedy=True)  # (B, A)
-        if N <= 1 or L <= 0:
-            return a_greedy0.unsqueeze(1), logits0
+        use_cont = (float(self.cfg.mpc_cont_sigma) > 0.0)
+        if use_cont:
+            v_greedy0 = heads.policy.expected_action_vector(logits0)  # (B, A)
+        else:
+            a_greedy0 = heads.policy.sample(logits0, greedy=True)     # (B, A)
 
         # 2) Tile h0 and KV cache to (B * N)
         BN = B * N
@@ -205,16 +208,21 @@ class DreamerMPC:
         vs = tuple(v.unsqueeze(1).expand(B, N, *v.shape[1:]).reshape(BN, *v.shape[1:]).contiguous() for v in vs0)
         h = h0.unsqueeze(1).expand(B, N, -1).reshape(BN, -1)
 
-        # Build step-0 actions: branch 0 = greedy, branches 1..N-1 = sampled at mpc_temp
-        a_samp0 = heads.policy.sample(
-            logits0.unsqueeze(1).expand(B, N - 1, -1).reshape(B * (N - 1), -1),
-            greedy=False, temperature=self.cfg.mpc_temp
-        ).reshape(B, N - 1, -1)
-        a_all0 = torch.cat([a_greedy0.unsqueeze(1), a_samp0], dim=1)  # (B, N, A)
-
         plan_steps = max(1, min(int(self.cfg.mpc_stride), L))
-        first_acts = torch.zeros(B, N, plan_steps, heads.policy.n_actions, dtype=torch.long, device=dev)
-        first_acts[:, :, 0] = a_all0
+        if use_cont:
+            sig = float(self.cfg.mpc_cont_sigma)
+            v_samp0 = (v_greedy0.unsqueeze(1) + sig * torch.randn(B, N - 1, heads.policy.n_actions, device=dev)).clamp(-1.0, 1.0)
+            v_all0 = torch.cat([v_greedy0.unsqueeze(1), v_samp0], dim=1)  # (B, N, A)
+            first_acts = torch.zeros(B, N, plan_steps, heads.policy.n_actions, dtype=torch.float32, device=dev)
+            first_acts[:, :, 0] = v_all0
+        else:
+            a_samp0 = heads.policy.sample(
+                logits0.unsqueeze(1).expand(B, N - 1, -1).reshape(B * (N - 1), -1),
+                greedy=False, temperature=self.cfg.mpc_temp
+            ).reshape(B, N - 1, -1)
+            a_all0 = torch.cat([a_greedy0.unsqueeze(1), a_samp0], dim=1)  # (B, N, A)
+            first_acts = torch.zeros(B, N, plan_steps, heads.policy.n_actions, dtype=torch.long, device=dev)
+            first_acts[:, :, 0] = a_all0
 
         step_1c = torch.full((BN, 1), self.emax, device=dev, dtype=torch.long)
         sig_1c = torch.full((BN, 1), self.ctx_sig, device=dev, dtype=torch.long)
@@ -230,20 +238,34 @@ class DreamerMPC:
 
         with torch.autocast("cuda", torch.bfloat16):
             for k in range(L):
-                if k == 0:
-                    a_k = a_all0.reshape(BN, -1)
-                else:
-                    lg_k = heads.policy.at(h.float(), 0)
-                    a_g = heads.policy.sample(lg_k, greedy=True).reshape(B, N, -1)
-                    if k < int(self.cfg.mpc_sample_steps):
-                        a_s = heads.policy.sample(lg_k, greedy=False, temperature=self.cfg.mpc_temp).reshape(B, N, -1)
-                        a_k = torch.cat([a_g[:, :1], a_s[:, 1:]], dim=1).reshape(BN, -1)
+                if use_cont:
+                    if k == 0:
+                        v_k = v_all0.reshape(BN, -1)
                     else:
-                        a_k = a_g.reshape(BN, -1)
-                    if k < plan_steps:
-                        first_acts[:, :, k] = a_k.reshape(B, N, -1)
-
-                act_1[:, 0, :D] = heads.policy.action_vector(a_k)
+                        lg_k = heads.policy.at(h.float(), 0)
+                        v_g = heads.policy.expected_action_vector(lg_k).reshape(B, N, -1)
+                        if k < int(self.cfg.mpc_sample_steps):
+                            v_s = (v_g[:, 1:] + float(self.cfg.mpc_cont_sigma) * torch.randn_like(v_g[:, 1:])).clamp(-1.0, 1.0)
+                            v_k = torch.cat([v_g[:, :1], v_s], dim=1).reshape(BN, -1)
+                        else:
+                            v_k = v_g.reshape(BN, -1)
+                        if k < plan_steps:
+                            first_acts[:, :, k] = v_k.reshape(B, N, -1)
+                    act_1[:, 0, :D] = v_k
+                else:
+                    if k == 0:
+                        a_k = a_all0.reshape(BN, -1)
+                    else:
+                        lg_k = heads.policy.at(h.float(), 0)
+                        a_g = heads.policy.sample(lg_k, greedy=True).reshape(B, N, -1)
+                        if k < int(self.cfg.mpc_sample_steps):
+                            a_s = heads.policy.sample(lg_k, greedy=False, temperature=self.cfg.mpc_temp).reshape(B, N, -1)
+                            a_k = torch.cat([a_g[:, :1], a_s[:, 1:]], dim=1).reshape(BN, -1)
+                        else:
+                            a_k = a_g.reshape(BN, -1)
+                        if k < plan_steps:
+                            first_acts[:, :, k] = a_k.reshape(B, N, -1)
+                    act_1[:, 0, :D] = heads.policy.action_vector(a_k)
                 act_1[:, 0, D] = 0.0
 
                 # K-step shortcut denoising (share initial noise across N candidates per env for variance reduction!)
@@ -313,7 +335,7 @@ def run_multi_gpu(cfg, gpus):
                 "--mpc_sample_steps", str(cfg.mpc_sample_steps), "--mpc_until", str(cfg.mpc_until),
                 "--mpc_stride", str(cfg.mpc_stride), "--mpc_margin", str(cfg.mpc_margin),
                 "--mpc_gamma", str(cfg.mpc_gamma), "--mpc_term_prob", str(cfg.mpc_term_prob),
-                "--mpc_compile", str(cfg.mpc_compile), "--_save_raw", rp,
+                "--mpc_compile", str(cfg.mpc_compile), "--mpc_cont_sigma", str(cfg.mpc_cont_sigma), "--_save_raw", rp,
             ]
             env = dict(os.environ)
             env["CUDA_VISIBLE_DEVICES"] = g
@@ -448,9 +470,14 @@ def run_single(cfg):
                                 mpc_plan, _, ov = mpc.plan(policy)
                                 ov_list.append(ov)
                                 mpc_plan_idx = 0
-                            a = mpc_plan[:, mpc_plan_idx]
+                            step_act = mpc_plan[:, mpc_plan_idx]
                             mpc_plan_idx += 1
-                            env_a = policy.env_action(a)
+                            if float(cfg.mpc_cont_sigma) > 0.0:
+                                a = policy.heads.policy.encode(step_act)
+                                env_a = step_act.cpu().numpy()
+                            else:
+                                a = step_act
+                                env_a = policy.env_action(a)
                         else:
                             mpc_plan = None
                             tau = 0.0 if cfg.clean_ctx else None
