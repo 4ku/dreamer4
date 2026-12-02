@@ -55,6 +55,7 @@ M=${M:-128}                         # real episodes collected per iteration
 COLLECT_T=${COLLECT_T:-1.3}         # sampling temperature during collection
 SEED=${SEED:-4000000}               # collection seed base
 EVAL_N=${EVAL_N:-128}               # greedy held-out episodes per iteration
+EVAL_RL=${EVAL_RL:-1}               # 1: evaluate post-PMPO rl_i on held-out seeds
 EVAL_WM=${EVAL_WM:-1}               # 1: also evaluate post-refresh wm_i on held-out seeds
 EVAL_SEED=${EVAL_SEED:-900000}      # held-out evaluation seed
 TARGET_SR=${TARGET_SR:-0.90}        # stop when >= TARGET_SR for TARGET_N consecutive iters
@@ -77,6 +78,8 @@ BC_ANCHOR_ONLINE_FRAC=${BC_ANCHOR_ONLINE_FRAC:-0.5} # <0 = adaptive up to 0.75
 BC_ANCHOR_BATCH=${BC_ANCHOR_BATCH:-0}   # 0 = RBATCH/4; e.g. 48 for low-variance self-imitation
 BC_ANCHOR_EARLY_FRAC=${BC_ANCHOR_EARLY_FRAC:-0.0} # >0: fraction of anchor clips from [0, BC_ANCHOR_EARLY_T]
 BC_ANCHOR_EARLY_T=${BC_ANCHOR_EARLY_T:-45}
+BC_ANCHOR_RECENT_PARTS=${BC_ANCHOR_RECENT_PARTS:-0} # >0: online successes from newest N online dirs
+BC_LAST_PARTS=${BC_LAST_PARTS:-1}   # last N online dirs for distillation/demos (>=4 when M=64)
 SWA_ALPHA=${SWA_ALPHA:-0.0}             # >0 (e.g. 0.25): Online SWA blend (1-a)*wm_i + a*prev_wm (0 extra eps)
 DYN_MOTION_BIAS=${DYN_MOTION_BIAS:-0.0} # >0: active-motion window sampling in FastEpisodeStore
 BC_LOSS_W=${BC_LOSS_W:-1.0}
@@ -206,7 +209,7 @@ while :; do
 
   # ---- Stage 2: Greedy held-out evaluation (2 GPUs) ----
   t0=$(date +%s)
-  if [ "$EVAL_N" -gt 0 ] && ! cut -f1 "$R/heldout.tsv" | grep -qx "$i"; then
+  if [ "$EVAL_N" -gt 0 ] && [ "$EVAL_RL" = 1 ] && ! cut -f1 "$R/heldout.tsv" | grep -qx "$i"; then
     stamp "iter $i: held-out greedy eval ($EVAL_N eps on GPUs $GPUS)"
     $PY "$HERE/eval_margin.py" --dyn "$WM" --data "$FIRST" \
       --out "$R/rl_$i/heldout.json" --n "$EVAL_N" --envs 64 --seed "$EVAL_SEED" --gpus "$GPUS" \
@@ -281,9 +284,9 @@ print('%d\t%d\t%.4f\t%.3f' % (i, prev + len(e), sum(x['success'] for x in e)/len
         --steps "$K" --batch "$RBATCH" --dyn_batch "$DYN_BATCH" \
         --lr "$RLR" --dyn_lr "$RDLR" --dyn_warmup "$WARM" --dyn_weight "$DYN_W" \
         --fwd_weight "$FWD_W" --bc_loss_weight "$BC_LOSS_W" \
-        --distill "$DISTILL" --bc_last_part 1 --bc_anchor "$BC_ANCHOR" --bc_anchor_online "$BC_ANCHOR_ONLINE" \
+        --distill "$DISTILL" --bc_last_part 1 --bc_last_parts "$BC_LAST_PARTS" --bc_anchor "$BC_ANCHOR" --bc_anchor_online "$BC_ANCHOR_ONLINE" \
         --bc_anchor_temp "$BC_ANCHOR_TEMP" --bc_anchor_online_frac "$BC_ANCHOR_ONLINE_FRAC" \
-        --bc_anchor_batch "$BC_ANCHOR_BATCH" --bc_anchor_early_frac "$BC_ANCHOR_EARLY_FRAC" --bc_anchor_early_t "$BC_ANCHOR_EARLY_T" \
+        --bc_anchor_batch "$BC_ANCHOR_BATCH" --bc_anchor_early_frac "$BC_ANCHOR_EARLY_FRAC" --bc_anchor_early_t "$BC_ANCHOR_EARLY_T" --bc_anchor_recent_parts "$BC_ANCHOR_RECENT_PARTS" \
         --dyn_motion_bias "$DYN_MOTION_BIAS" \
         --dyn_online_frac "$ONLINE_FRAC" --dyn_recent_parts "$DYN_RECENT_PARTS" \
         --dyn_recent_frac "$DYN_RECENT_FRAC" --dyn_fail_weight "$FAIL_W" \
@@ -296,9 +299,9 @@ print('%d\t%d\t%.4f\t%.3f' % (i, prev + len(e), sum(x['success'] for x in e)/len
         --steps "$K" --batch "$RBATCH" --dyn_batch "$DYN_BATCH" \
         --lr "$RLR" --dyn_lr "$RDLR" --dyn_warmup "$WARM" --dyn_weight "$DYN_W" \
         --fwd_weight "$FWD_W" --bc_loss_weight "$BC_LOSS_W" \
-        --distill "$DISTILL" --bc_last_part 1 --bc_anchor "$BC_ANCHOR" --bc_anchor_online "$BC_ANCHOR_ONLINE" \
+        --distill "$DISTILL" --bc_last_part 1 --bc_last_parts "$BC_LAST_PARTS" --bc_anchor "$BC_ANCHOR" --bc_anchor_online "$BC_ANCHOR_ONLINE" \
         --bc_anchor_temp "$BC_ANCHOR_TEMP" --bc_anchor_online_frac "$BC_ANCHOR_ONLINE_FRAC" \
-        --bc_anchor_batch "$BC_ANCHOR_BATCH" --bc_anchor_early_frac "$BC_ANCHOR_EARLY_FRAC" --bc_anchor_early_t "$BC_ANCHOR_EARLY_T" \
+        --bc_anchor_batch "$BC_ANCHOR_BATCH" --bc_anchor_early_frac "$BC_ANCHOR_EARLY_FRAC" --bc_anchor_early_t "$BC_ANCHOR_EARLY_T" --bc_anchor_recent_parts "$BC_ANCHOR_RECENT_PARTS" \
         --dyn_motion_bias "$DYN_MOTION_BIAS" \
         --dyn_online_frac "$ONLINE_FRAC" --dyn_recent_parts "$DYN_RECENT_PARTS" \
         --dyn_recent_frac "$DYN_RECENT_FRAC" --dyn_fail_weight "$FAIL_W" \

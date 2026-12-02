@@ -402,6 +402,8 @@ def parse_args():
                          "(concentrates imitation capacity on precision initial grasp/approach)")
     ap.add_argument("--bc_anchor_early_t", type=int, default=45,
                     help="end-frame cap for early anchor clips when --bc_anchor_early_frac > 0")
+    ap.add_argument("--bc_anchor_recent_parts", type=int, default=0,
+                    help="with --bc_anchor_online 1: > 0 restricts online successes to the newest N online data dirs")
     ap.add_argument("--dyn_motion_bias", type=float, default=0.0,
                     help="> 0 (e.g. 0.8 or 1.0): probability of sampling video-prediction windows proportional "
                          "to proprio velocity + |reward| instead of uniformly (focuses WM on active contacts)")
@@ -437,6 +439,9 @@ def parse_args():
                     help="1: the demonstrations are ALL training episodes of the last data dir (the "
                          "newest collection, failures included), so the policy is distilled on its "
                          "own behaviour while the transformer moves. NOT in the paper")
+    ap.add_argument("--bc_last_parts", type=int, default=0,
+                    help="> 0: demonstrations are ALL training episodes of the last N online data dirs "
+                         "(prevents overfitting to a single small 64-ep collection while staying on-policy)")
     ap.add_argument("--reward_bins", type=int, default=255)
     ap.add_argument("--reward_bin_low", type=float, default=-1.0,
                     help="two-hot range in symlog space; must cover the environment's rewards")
@@ -718,8 +723,16 @@ def train(cfg, world, out, writer, episodes, demos, n_train, dev, rng, init=None
         n_base = sum(len(p) for p in parts[:cfg.base_parts])
         base_demos = [i for i in range(min(n_base, n_train)) if episodes[i]["bc_weight"] > 0]
         if cfg.bc_anchor_online:
-            online_succ = [i for i in range(n_base, n_train)
+            online_parts = parts[cfg.base_parts:]
+            if cfg.bc_anchor_recent_parts > 0 and len(online_parts) > cfg.bc_anchor_recent_parts:
+                online_start = len(ds) - sum(len(p) for p in online_parts[-cfg.bc_anchor_recent_parts:])
+            else:
+                online_start = n_base
+            online_succ = [i for i in range(online_start, n_train)
                            if episodes[i].get("meta", {}).get("success", False)]
+            if not online_succ and online_start > n_base:
+                online_succ = [i for i in range(n_base, n_train)
+                               if episodes[i].get("meta", {}).get("success", False)]
             anchor_ids = base_demos + online_succ
             if not anchor_ids:
                 raise ValueError("--bc_anchor_online: no base demos or online successes found")
@@ -957,13 +970,17 @@ def main():
             log(f"reward head learns the recorded rewards {cfg.reward_offset:+g} per step", flush=True)
         if cfg.value_weight > 0:
             add_returns(episodes, cfg.gamma)
-        if cfg.bc_last_part:
+        if cfg.bc_last_part or cfg.bc_last_parts > 0:
             parts = getattr(ds, "parts", None) or [ds]
-            demos = list(range(len(ds) - len(parts[-1]), n_train))
+            n_last = cfg.bc_last_parts if cfg.bc_last_parts > 0 else 1
+            online_parts = parts[cfg.base_parts:] if len(parts) > cfg.base_parts else parts
+            take = online_parts[-n_last:]
+            n_take = sum(len(p) for p in take)
+            demos = list(range(max(0, len(ds) - n_take), n_train))
             if not demos:
-                raise ValueError("--bc_last_part: the last data dir has no training episode (it fell into "
-                                 "the held-out tail; use --val_frac 0)")
-            log(f"demonstrations: all {len(demos)} training episodes of the last data dir "
+                raise ValueError("--bc_last_part(s): the selected last data dirs have no training episode "
+                                 "(fell into the held-out tail; use --val_frac 0)")
+            log(f"demonstrations: all {len(demos)} training episodes of the last {len(take)} data dir(s) "
                 f"(distillation of the policy that collected them)", flush=True)
         elif cfg.bc_online_top > 0:
             parts = getattr(ds, "parts", None) or [ds]
