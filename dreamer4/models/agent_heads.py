@@ -211,6 +211,13 @@ class PolicyHead(nn.Module):
             return self.bin_values[codes.long()]
         return nn.functional.one_hot(codes.long(), self.n_actions).float()
 
+    def expected_action_vector(self, logits: torch.Tensor, *, temperature: float = 1.0) -> torch.Tensor:
+        """Continuous expectation E[a] = sum_k softmax(logits/T)_k * bin_values_k (zero-latency sub-bin decoding)."""
+        if not self.bins:
+            return self.action_vector(self.sample(logits, greedy=True))
+        probs = (self._split(logits.float()) / max(1e-4, float(temperature))).softmax(-1)
+        return (probs * self.bin_values).sum(-1)
+
     def encode(self, vectors: torch.Tensor) -> torch.Tensor:
         """Recorded action vectors -> codes: the one-hot's index, or the nearest bin per dimension."""
         if self.bins:

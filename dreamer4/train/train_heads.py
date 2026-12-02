@@ -652,7 +652,7 @@ def train(cfg, world, out, writer, episodes, demos, n_train, dev, rng, init=None
                + (list(fwd_model.parameters()) if fwd_model is not None else []), "lr": cfg.lr}]
     if cfg.dyn_lr > 0:
         groups.append({"params": list(world.dyn.parameters()), "lr": cfg.dyn_lr})
-    opt = torch.optim.AdamW(groups, weight_decay=cfg.weight_decay)
+    opt = torch.optim.AdamW(groups, weight_decay=cfg.weight_decay, fused=(dev.type == "cuda"))
 
     def cosine(s):
         return 0.5 * (1.0 + math.cos(math.pi * min(s, cfg.steps) / cfg.steps))

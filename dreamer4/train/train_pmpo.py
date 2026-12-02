@@ -673,7 +673,7 @@ def main():
         log(f"warm start from {cfg.init_from}, KL prior from {cfg.prior_from or cfg.init_from}", flush=True)
 
         opt = torch.optim.AdamW([{"params": agent.policy_params, "lr": cfg.lr},
-                                 {"params": agent.value_params, "lr": cfg.value_lr}], weight_decay=0.0)
+                                 {"params": agent.value_params, "lr": cfg.value_lr}], weight_decay=0.0, fused=(dev.type == "cuda"))
         base_lrs = [cfg.lr, cfg.value_lr]
         all_params = agent.policy_params + agent.value_params
 
