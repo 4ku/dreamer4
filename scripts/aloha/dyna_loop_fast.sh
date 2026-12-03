@@ -58,6 +58,7 @@ SEED=${SEED:-4000000}               # collection seed base
 EVAL_N=${EVAL_N:-128}               # greedy held-out episodes per iteration
 EVAL_RL=${EVAL_RL:-1}               # 1: evaluate post-PMPO rl_i on held-out seeds
 EVAL_WM=${EVAL_WM:-1}               # 1: also evaluate post-refresh wm_i on held-out seeds
+EVAL_EVERY=${EVAL_EVERY:-1}         # evaluate held-out every N iters (and always on final iter)
 EVAL_DECODE=${EVAL_DECODE:-argmax}  # argmax | expect (continuous E[a]=sum p*v)
 EVAL_SEED=${EVAL_SEED:-900000}      # held-out evaluation seed
 TARGET_SR=${TARGET_SR:-0.90}        # stop when >= TARGET_SR for TARGET_N consecutive iters
@@ -332,7 +333,7 @@ torch.save(c1, cur_p)
   CK=$R/wm_$i/checkpoints/latest.pt
 
   # ---- Stage 4b: Post-refresh greedy held-out eval (wm_i) ----
-  if [ "$EVAL_N" -gt 0 ] && [ "$EVAL_WM" = 1 ] && ! cut -f1 "$R/heldout.tsv" | grep -qx "wm_$i"; then
+  if [ "$EVAL_N" -gt 0 ] && [ "$EVAL_WM" = 1 ] && { [ "$EVAL_EVERY" -le 1 ] || [ $((i % EVAL_EVERY)) -eq 0 ] || [ "$i" -eq "$ITERS" ]; } && ! cut -f1 "$R/heldout.tsv" | grep -qx "wm_$i"; then
     t_ew=$(date +%s)
     stamp "iter $i: post-refresh held-out greedy eval wm_$i ($EVAL_N eps on GPUs $GPUS)"
     $PY "$HERE/eval_margin.py" --dyn "$WM" --data "$FIRST" \
